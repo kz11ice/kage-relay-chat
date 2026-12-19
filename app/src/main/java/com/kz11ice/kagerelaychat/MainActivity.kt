@@ -165,7 +165,9 @@ private const val KEY_SELF_EC_PRIV = "self_ec_priv_v1"
 private const val KEY_SELF_EC_PUB = "self_ec_pub_v1"
 private const val KEY_PEER_PUBKEYS = "peer_ec_pubkeys_v1"
 
-private val networkExecutor = Executors.newSingleThreadExecutor()
+// ポーリングと送信・暗号化を分離して詰まりを軽減
+private val pollExecutor = Executors.newSingleThreadExecutor()
+private val workerExecutor = Executors.newFixedThreadPool(3)
 private val mainHandler = Handler(Looper.getMainLooper())
 
 private fun nowTimeString(): String =
@@ -305,8 +307,8 @@ private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainTex
 private fun decryptFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): String? =
     decryptBytesFromPeer(selfPrivate, peerPubB64, ivB64, ctB64)?.toString(Charsets.UTF_8)
 
-// ギャラリーへ保存せず、送信前だけメモリ上で縮小＆JPEG圧縮する（端末保存なし）
-private fun compressUriToJpegBytes(context: Context, uri: android.net.Uri, maxSide: Int = 900, quality: Int = 70): ByteArray? {
+// ギャラリーへ保存せず、送信前だけ縮小＆JPEG圧縮する（端末保存なし）
+private fun compressUriToJpegBytes(context: Context, uri: android.net.Uri, maxSide: Int = 800, quality: Int = 65): ByteArray? {
     return try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -388,17 +390,17 @@ private fun saveAuthTokens(context: Context, tokens: Map<String, String>) {
 private fun sendRelayPacket(
     toId: String,
     bodyJson: JSONObject,
-    onResult: (Boolean) -> Unit
+    onResult: (Boolean) -> Unit = {}
 ) {
-    networkExecutor.execute {
+    workerExecutor.execute {
         var ok = false
         var conn: HttpURLConnection? = null
         try {
             val url = URL("$RELAY_BASE_URL/send")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 8000
-                readTimeout = 8000
+                connectTimeout = 6000
+                readTimeout = 6000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
@@ -424,7 +426,7 @@ private fun pollRelayPackets(
     boxId: String,
     onMessages: (List<String>) -> Unit
 ) {
-    networkExecutor.execute {
+    pollExecutor.execute {
         val bodies = mutableListOf<String>()
         var conn: HttpURLConnection? = null
         try {
@@ -432,8 +434,8 @@ private fun pollRelayPackets(
             val url = URL("$RELAY_BASE_URL/poll?box=$encoded")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 8000
+                connectTimeout = 6000
+                readTimeout = 6000
             }
             if (conn.responseCode in 200..299) {
                 val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use {
@@ -511,10 +513,12 @@ private fun saveState(
     }
     root.put("messages", msgsObj)
 
-    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .putString(KEY_STATE_JSON, root.toString())
-        .apply()
+    workerExecutor.execute {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_STATE_JSON, root.toString())
+            .apply()
+    }
 }
 
 private data class LoadedState(
@@ -661,146 +665,181 @@ private fun KageRelayApp() {
         }
     }
 
-    // 3秒ごとに自分の受信箱（myInviteCode）をポーリングして申請・承認・E2EEメッセージ/写真を取り込む
-    LaunchedEffect(myInviteCode) {
+    // トーク画面中は 1.5秒、一覧/設定中は 5秒に切り替え
+    LaunchedEffect(myInviteCode, activeChatFriendId) {
         while (true) {
             pollRelayPackets(myInviteCode) { rawBodies ->
-                var changed = false
-                rawBodies.forEach { raw ->
-                    val json = try {
-                        JSONObject(raw)
-                    } catch (_: Exception) {
-                        null
-                    } ?: return@forEach
+                workerExecutor.execute {
+                    val parsedItems = mutableListOf<Pair<String, JSONObject>>()
+                    rawBodies.forEach { raw ->
+                        val json = try {
+                            JSONObject(raw)
+                        } catch (_: Exception) {
+                            null
+                        } ?: return@forEach
+                        val type = json.optString("type", "")
+                        val fromId = normalizeId(json.optString("fromId", ""))
+                        if (fromId.isEmpty() || fromId == myInviteCode) return@forEach
 
-                    val type = json.optString("type", "")
-                    val fromId = normalizeId(json.optString("fromId", ""))
-                    if (fromId.isEmpty() || fromId == myInviteCode) return@forEach
-
-                    when (type) {
-                        "friend_request" -> {
-                            val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
-                            val fromPub = json.optString("pubKey", "")
-                            if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
-                                pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
-                                changed = true
-                            }
-                        }
-                        "friend_accept" -> {
-                            val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
-                            val fromPub = json.optString("pubKey", "")
-                            if (fromPub.isNotBlank()) {
-                                peerPubKeys[fromId] = fromPub
-                                savePeerPubKeys(context, peerPubKeys)
-                            }
-                            val idx = friends.indexOfFirst { it.id == fromId }
-                            if (idx >= 0) {
-                                friends[idx] = friends[idx].copy(
-                                    lastMessage = "E2EE鍵交換完了・相互追加済み",
-                                    lastTime = nowTimeString()
-                                )
-                            } else {
-                                friends.add(
-                                    0,
-                                    FriendItem(fromId, fromName, "E2EE鍵交換完了・相互追加済み", nowTimeString(), 0)
-                                )
-                            }
-                            if (!authTokens.containsKey(fromId)) {
-                                authTokens[fromId] = generateAuthToken()
-                                saveAuthTokens(context, authTokens)
-                            }
-                            changed = true
-                        }
-                        "img_e2ee" -> {
-                            val peerPub = peerPubKeys[fromId]
-                            val iv = json.optString("iv", "")
-                            val ct = json.optString("ct", "")
-                            val decBytes = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
-                                decryptBytesFromPeer(myPrivateKey, peerPub, iv, ct)
-                            } else {
-                                null
-                            }
-                            val timeStr = nowTimeString()
-                            val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
-                            if (decBytes != null) {
-                                val imgB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
-                                thread.add(ChatMessage("写真（保存なし）", false, timeStr, imageB64 = imgB64))
-                                messagesVersion += 1
-                                val idx = friends.indexOfFirst { it.id == fromId }
-                                if (idx >= 0) {
-                                    val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
-                                    friends[idx] = friends[idx].copy(
-                                        lastMessage = "[写真]",
-                                        lastTime = timeStr,
-                                        unread = unread
-                                    )
-                                }
-                            } else {
-                                thread.add(ChatMessage("[写真復号不可]", false, timeStr))
-                                messagesVersion += 1
-                            }
-                            changed = true
-                        }
-                        "msg_e2ee" -> {
-                            val peerPub = peerPubKeys[fromId]
-                            val iv = json.optString("iv", "")
-                            val ct = json.optString("ct", "")
-                            val text = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
-                                decryptFromPeer(myPrivateKey, peerPub, iv, ct) ?: "[復号失敗：鍵不一致]"
-                            } else {
-                                "[復号不可：公開鍵未交換]"
-                            }
-                            val timeStr = nowTimeString()
-                            val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
-                            thread.add(ChatMessage(text, false, timeStr))
-                            messagesVersion += 1
-                            val idx = friends.indexOfFirst { it.id == fromId }
-                            if (idx >= 0) {
-                                val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
-                                friends[idx] = friends[idx].copy(
-                                    lastMessage = text,
-                                    lastTime = timeStr,
-                                    unread = unread
-                                )
-                            } else {
-                                friends.add(
-                                    0,
-                                    FriendItem(fromId, "Friend-${fromId.takeLast(4)}", text, timeStr, 1)
-                                )
-                            }
-                            changed = true
-                        }
-                        "msg" -> {
-                            val text = json.optString("text", "")
-                            if (text.isNotBlank()) {
-                                val timeStr = nowTimeString()
-                                val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
-                                thread.add(ChatMessage(text, false, timeStr))
-                                messagesVersion += 1
-                                val idx = friends.indexOfFirst { it.id == fromId }
-                                if (idx >= 0) {
-                                    val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
-                                    friends[idx] = friends[idx].copy(
-                                        lastMessage = text,
-                                        lastTime = timeStr,
-                                        unread = unread
-                                    )
+                        when (type) {
+                            "img_e2ee" -> {
+                                val peerPub = peerPubKeys[fromId]
+                                val iv = json.optString("iv", "")
+                                val ct = json.optString("ct", "")
+                                val decBytes = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
+                                    decryptBytesFromPeer(myPrivateKey, peerPub, iv, ct)
                                 } else {
-                                    friends.add(
-                                        0,
-                                        FriendItem(fromId, "Friend-${fromId.takeLast(4)}", text, timeStr, 1)
-                                    )
+                                    null
                                 }
-                                changed = true
+                                val payload = JSONObject().apply {
+                                    put("kind", "img")
+                                    put("fromId", fromId)
+                                    if (decBytes != null) {
+                                        put("imgB64", Base64.encodeToString(decBytes, Base64.NO_WRAP))
+                                    } else {
+                                        put("errorText", "[写真復号不可]")
+                                    }
+                                }
+                                parsedItems.add(type to payload)
                             }
+                            "msg_e2ee" -> {
+                                val peerPub = peerPubKeys[fromId]
+                                val iv = json.optString("iv", "")
+                                val ct = json.optString("ct", "")
+                                val text = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
+                                    decryptFromPeer(myPrivateKey, peerPub, iv, ct) ?: "[復号失敗：鍵不一致]"
+                                } else {
+                                    "[復号不可：公開鍵未交換]"
+                                }
+                                val payload = JSONObject().apply {
+                                    put("kind", "msg")
+                                    put("fromId", fromId)
+                                    put("text", text)
+                                }
+                                parsedItems.add(type to payload)
+                            }
+                            else -> parsedItems.add(type to json)
+                        }
+                    }
+
+                    if (parsedItems.isEmpty()) return@execute
+
+                    mainHandler.post {
+                        var changed = false
+                        parsedItems.forEach { (type, item) ->
+                            val fromId = normalizeId(item.optString("fromId", ""))
+                            when (type) {
+                                "friend_request" -> {
+                                    val fromName = item.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                                    val fromPub = item.optString("pubKey", "")
+                                    if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
+                                        pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
+                                        changed = true
+                                    }
+                                }
+                                "friend_accept" -> {
+                                    val fromName = item.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                                    val fromPub = item.optString("pubKey", "")
+                                    if (fromPub.isNotBlank()) {
+                                        peerPubKeys[fromId] = fromPub
+                                        savePeerPubKeys(context, peerPubKeys)
+                                    }
+                                    val idx = friends.indexOfFirst { it.id == fromId }
+                                    if (idx >= 0) {
+                                        friends[idx] = friends[idx].copy(
+                                            lastMessage = "E2EE鍵交換完了・相互追加済み",
+                                            lastTime = nowTimeString()
+                                        )
+                                    } else {
+                                        friends.add(
+                                            0,
+                                            FriendItem(fromId, fromName, "E2EE鍵交換完了・相互追加済み", nowTimeString(), 0)
+                                        )
+                                    }
+                                    if (!authTokens.containsKey(fromId)) {
+                                        authTokens[fromId] = generateAuthToken()
+                                        saveAuthTokens(context, authTokens)
+                                    }
+                                    changed = true
+                                }
+                                "img_e2ee" -> {
+                                    val timeStr = nowTimeString()
+                                    val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
+                                    val imgB64 = item.optString("imgB64", "")
+                                    if (imgB64.isNotBlank()) {
+                                        thread.add(ChatMessage("写真（保存なし）", false, timeStr, imageB64 = imgB64))
+                                        messagesVersion += 1
+                                        val idx = friends.indexOfFirst { it.id == fromId }
+                                        if (idx >= 0) {
+                                            val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
+                                            friends[idx] = friends[idx].copy(
+                                                lastMessage = "[写真]",
+                                                lastTime = timeStr,
+                                                unread = unread
+                                            )
+                                        }
+                                    } else {
+                                        thread.add(ChatMessage(item.optString("errorText", "[写真復号不可]"), false, timeStr))
+                                        messagesVersion += 1
+                                    }
+                                    changed = true
+                                }
+                                "msg_e2ee" -> {
+                                    val text = item.optString("text", "")
+                                    val timeStr = nowTimeString()
+                                    val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
+                                    thread.add(ChatMessage(text, false, timeStr))
+                                    messagesVersion += 1
+                                    val idx = friends.indexOfFirst { it.id == fromId }
+                                    if (idx >= 0) {
+                                        val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
+                                        friends[idx] = friends[idx].copy(
+                                            lastMessage = text,
+                                            lastTime = timeStr,
+                                            unread = unread
+                                        )
+                                    } else {
+                                        friends.add(
+                                            0,
+                                            FriendItem(fromId, "Friend-${fromId.takeLast(4)}", text, timeStr, 1)
+                                        )
+                                    }
+                                    changed = true
+                                }
+                                "msg" -> {
+                                    val text = item.optString("text", "")
+                                    if (text.isNotBlank()) {
+                                        val timeStr = nowTimeString()
+                                        val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
+                                        thread.add(ChatMessage(text, false, timeStr))
+                                        messagesVersion += 1
+                                        val idx = friends.indexOfFirst { it.id == fromId }
+                                        if (idx >= 0) {
+                                            val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
+                                            friends[idx] = friends[idx].copy(
+                                                lastMessage = text,
+                                                lastTime = timeStr,
+                                                unread = unread
+                                            )
+                                        } else {
+                                            friends.add(
+                                                0,
+                                                FriendItem(fromId, "Friend-${fromId.takeLast(4)}", text, timeStr, 1)
+                                            )
+                                        }
+                                        changed = true
+                                    }
+                                }
+                            }
+                        }
+                        if (changed) {
+                            saveState(context, friends, messagesByFriend, pendingRequests)
                         }
                     }
                 }
-                if (changed) {
-                    saveState(context, friends, messagesByFriend, pendingRequests)
-                }
             }
-            delay(3000)
+            val waitMs = if (activeChatFriendId != null) 1500L else 5000L
+            delay(waitMs)
         }
     }
 
@@ -819,26 +858,33 @@ private fun KageRelayApp() {
         ) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
             val peerPub = peerPubKeys[activeFriend.id] ?: return@rememberLauncherForActivityResult
-            val jpegBytes = compressUriToJpegBytes(context, uri) ?: return@rememberLauncherForActivityResult
-            val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes) ?: return@rememberLauncherForActivityResult
-            val timeStr = nowTimeString()
-            val imgB64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-            val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
-            thread.add(ChatMessage("写真（保存なし）", true, timeStr, imageB64 = imgB64))
-            messagesVersion += 1
-            val idx = friends.indexOfFirst { it.id == activeFriend.id }
-            if (idx >= 0) {
-                friends[idx] = friends[idx].copy(lastMessage = "[写真]", lastTime = timeStr, unread = 0)
-            }
-            saveState(context, friends, messagesByFriend, pendingRequests)
+            val targetId = activeFriend.id
 
-            val packet = JSONObject().apply {
-                put("type", "img_e2ee")
-                put("fromId", myInviteCode)
-                put("iv", enc.optString("iv", ""))
-                put("ct", enc.optString("ct", ""))
+            workerExecutor.execute {
+                val jpegBytes = compressUriToJpegBytes(context, uri) ?: return@execute
+                val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes) ?: return@execute
+                val timeStr = nowTimeString()
+                val imgB64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+
+                mainHandler.post {
+                    val thread = messagesByFriend.getOrPut(targetId) { mutableListOf() }
+                    thread.add(ChatMessage("写真（保存なし）", true, timeStr, imageB64 = imgB64))
+                    messagesVersion += 1
+                    val idx = friends.indexOfFirst { it.id == targetId }
+                    if (idx >= 0) {
+                        friends[idx] = friends[idx].copy(lastMessage = "[写真]", lastTime = timeStr, unread = 0)
+                    }
+                    saveState(context, friends, messagesByFriend, pendingRequests)
+                }
+
+                val packet = JSONObject().apply {
+                    put("type", "img_e2ee")
+                    put("fromId", myInviteCode)
+                    put("iv", enc.optString("iv", ""))
+                    put("ct", enc.optString("ct", ""))
+                }
+                sendRelayPacket(targetId, packet)
             }
-            sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
         }
 
         ChatRoomScreen(
@@ -855,52 +901,45 @@ private fun KageRelayApp() {
                 val trimmed = text.trim()
                 if (trimmed.isNotEmpty()) {
                     val timeStr = nowTimeString()
-                    val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
-                    val peerPub = peerPubKeys[activeFriend.id]
-                    val enc = if (!peerPub.isNullOrBlank()) {
-                        encryptForPeer(myPrivateKey, peerPub, trimmed)
-                    } else {
-                        null
+                    val targetId = activeFriend.id
+                    val peerPub = peerPubKeys[targetId]
+
+                    // ローカル吹き出しを即反映
+                    val thread = messagesByFriend.getOrPut(targetId) { mutableListOf() }
+                    thread.add(ChatMessage(trimmed, true, timeStr))
+                    messagesVersion += 1
+                    val idx = friends.indexOfFirst { it.id == targetId }
+                    if (idx >= 0) {
+                        friends[idx] = friends[idx].copy(
+                            lastMessage = trimmed,
+                            lastTime = timeStr,
+                            unread = 0
+                        )
                     }
-                    if (enc != null) {
-                        thread.add(ChatMessage(trimmed, true, timeStr))
-                        messagesVersion += 1
-                        val idx = friends.indexOfFirst { it.id == activeFriend.id }
-                        if (idx >= 0) {
-                            friends[idx] = friends[idx].copy(
-                                lastMessage = trimmed,
-                                lastTime = timeStr,
-                                unread = 0
-                            )
-                        }
-                        saveState(context, friends, messagesByFriend, pendingRequests)
+                    saveState(context, friends, messagesByFriend, pendingRequests)
 
-                        val packet = JSONObject().apply {
-                            put("type", "msg_e2ee")
-                            put("fromId", myInviteCode)
-                            put("iv", enc.optString("iv", ""))
-                            put("ct", enc.optString("ct", ""))
+                    // 暗号化と送信はバックグラウンドで実行
+                    workerExecutor.execute {
+                        val enc = if (!peerPub.isNullOrBlank()) {
+                            encryptForPeer(myPrivateKey, peerPub, trimmed)
+                        } else {
+                            null
                         }
-                        sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
-                    } else {
-                        thread.add(ChatMessage(trimmed, true, timeStr))
-                        messagesVersion += 1
-                        val idx = friends.indexOfFirst { it.id == activeFriend.id }
-                        if (idx >= 0) {
-                            friends[idx] = friends[idx].copy(
-                                lastMessage = trimmed,
-                                lastTime = timeStr,
-                                unread = 0
-                            )
+                        val packet = if (enc != null) {
+                            JSONObject().apply {
+                                put("type", "msg_e2ee")
+                                put("fromId", myInviteCode)
+                                put("iv", enc.optString("iv", ""))
+                                put("ct", enc.optString("ct", ""))
+                            }
+                        } else {
+                            JSONObject().apply {
+                                put("type", "msg")
+                                put("fromId", myInviteCode)
+                                put("text", trimmed)
+                            }
                         }
-                        saveState(context, friends, messagesByFriend, pendingRequests)
-
-                        val packet = JSONObject().apply {
-                            put("type", "msg")
-                            put("fromId", myInviteCode)
-                            put("text", trimmed)
-                        }
-                        sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
+                        sendRelayPacket(targetId, packet)
                     }
                 }
             }
@@ -1036,7 +1075,7 @@ private fun KageRelayApp() {
                                 put("fromName", "Friend-${myInviteCode.takeLast(4)}")
                                 put("pubKey", myPublicKeyB64)
                             }
-                            sendRelayPacket(req.fromId, acceptPacket) { /* 承認返信完了 */ }
+                            sendRelayPacket(req.fromId, acceptPacket)
                         },
                         onReject = { req ->
                             pendingRequests.removeAll { it.fromId == req.fromId }
@@ -1218,11 +1257,7 @@ private fun KageRelayApp() {
                                     put("fromName", "Friend-${myInviteCode.takeLast(4)}")
                                     put("pubKey", myPublicKeyB64)
                                 }
-                                sendRelayPacket(code, reqPacket) { ok ->
-                                    if (!ok) {
-                                        // オフライン等の場合でも一覧には申請中として残る
-                                    }
-                                }
+                                sendRelayPacket(code, reqPacket)
                                 showAddSheet = false
                             }
                         }
@@ -1479,7 +1514,7 @@ private fun SettingsTab(
             ) {
                 Text("認証済み友達数: ${friendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(2.dp))
-                Text("リレー通信: $RELAY_BASE_URL（E2EE・写真対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                Text("リレー通信: $RELAY_BASE_URL（E2EE・最適化済み）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
