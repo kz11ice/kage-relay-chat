@@ -2,6 +2,7 @@ package com.kz11ice.kagerelaychat
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -65,6 +66,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val BgDark = Color(0xFF14191F)
 private val SurfaceDark = Color(0xFF1E242B)
@@ -102,6 +108,101 @@ private val KageDarkScheme = darkColorScheme(
     onSurface = TextPrimary
 )
 
+private const val PREFS_NAME = "kage_relay_mvp15_prefs"
+private const val KEY_STATE_JSON = "state_json"
+
+private fun nowTimeString(): String =
+    SimpleDateFormat("HH:mm", Locale.JAPAN).format(Date())
+
+private fun saveState(
+    context: Context,
+    friends: List<FriendItem>,
+    messagesByFriend: Map<String, List<ChatMessage>>
+) {
+    val root = JSONObject()
+    val friendsArr = JSONArray()
+    friends.forEach { f ->
+        friendsArr.put(
+            JSONObject().apply {
+                put("id", f.id)
+                put("name", f.name)
+                put("lastMessage", f.lastMessage)
+                put("lastTime", f.lastTime)
+                put("unread", f.unread)
+            }
+        )
+    }
+    root.put("friends", friendsArr)
+
+    val msgsObj = JSONObject()
+    messagesByFriend.forEach { (friendId, list) ->
+        val arr = JSONArray()
+        list.forEach { m ->
+            arr.put(
+                JSONObject().apply {
+                    put("text", m.text)
+                    put("isMine", m.isMine)
+                    put("time", m.time)
+                }
+            )
+        }
+        msgsObj.put(friendId, arr)
+    }
+    root.put("messages", msgsObj)
+
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_STATE_JSON, root.toString())
+        .apply()
+}
+
+private fun loadState(
+    context: Context
+): Pair<List<FriendItem>, Map<String, List<ChatMessage>>>? {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_STATE_JSON, null) ?: return null
+    return try {
+        val root = JSONObject(raw)
+        val friendsArr = root.optJSONArray("friends") ?: return null
+        val friends = mutableListOf<FriendItem>()
+        for (i in 0 until friendsArr.length()) {
+            val o = friendsArr.getJSONObject(i)
+            friends.add(
+                FriendItem(
+                    id = o.getString("id"),
+                    name = o.getString("name"),
+                    lastMessage = o.optString("lastMessage", ""),
+                    lastTime = o.optString("lastTime", ""),
+                    unread = o.optInt("unread", 0)
+                )
+            )
+        }
+
+        val msgsObj = root.optJSONObject("messages") ?: JSONObject()
+        val messagesByFriend = mutableMapOf<String, List<ChatMessage>>()
+        val keys = msgsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val arr = msgsObj.optJSONArray(k) ?: continue
+            val list = mutableListOf<ChatMessage>()
+            for (i in 0 until arr.length()) {
+                val m = arr.getJSONObject(i)
+                list.add(
+                    ChatMessage(
+                        text = m.getString("text"),
+                        isMine = m.optBoolean("isMine", true),
+                        time = m.optString("time", "")
+                    )
+                )
+            }
+            messagesByFriend[k] = list
+        }
+        friends to messagesByFriend
+    } catch (_: Exception) {
+        null
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -119,28 +220,49 @@ private fun KageRelayApp() {
     val context = LocalContext.current
     val myInviteCode = remember { "KR-8A4M-92X1" }
 
+    val loaded = remember { loadState(context) }
+
     var currentTab by remember { mutableStateOf(MainTab.TALKS) }
     var activeChatFriendId by remember { mutableStateOf<String?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
 
     val friends = remember {
-        mutableStateListOf(
-            FriendItem("KR-1001", "Aoi", "了解、後でまた送るね", "14:20", 1),
-            FriendItem("KR-2044", "Ren", "疎通テストOK", "昨日", 0)
-        )
+        mutableStateListOf<FriendItem>().apply {
+            if (loaded != null && loaded.first.isNotEmpty()) {
+                addAll(loaded.first)
+            } else {
+                add(FriendItem("KR-1001", "Aoi", "了解、後でまた送るね", "14:20", 1))
+                add(FriendItem("KR-2044", "Ren", "疎通テストOK", "昨日", 0))
+            }
+        }
     }
 
     val messagesByFriend = remember {
-        mutableMapOf(
-            "KR-1001" to mutableStateListOf(
-                ChatMessage("テスト送信できた？", true, "14:18"),
-                ChatMessage("了解、後でまた送るね", false, "14:20")
-            ),
-            "KR-2044" to mutableStateListOf(
-                ChatMessage("疎通テストOK", false, "昨日")
-            )
-        )
+        mutableMapOf<String, MutableList<ChatMessage>>().apply {
+            if (loaded != null) {
+                loaded.second.forEach { (k, v) ->
+                    put(k, v.toMutableList())
+                }
+            }
+            if (!containsKey("KR-1001")) {
+                put(
+                    "KR-1001",
+                    mutableListOf(
+                        ChatMessage("テスト送信できた？", true, "14:18"),
+                        ChatMessage("了解、後でまた送るね", false, "14:20")
+                    )
+                )
+            }
+            if (!containsKey("KR-2044")) {
+                put(
+                    "KR-2044",
+                    mutableListOf(
+                        ChatMessage("疎通テストOK", false, "昨日")
+                    )
+                )
+            }
+        }
     }
 
     val activeFriend = friends.firstOrNull { it.id == activeChatFriendId }
@@ -161,15 +283,17 @@ private fun KageRelayApp() {
             onSend = { text ->
                 val trimmed = text.trim()
                 if (trimmed.isNotEmpty()) {
-                    thread.add(ChatMessage(trimmed, true, "今"))
+                    val timeStr = nowTimeString()
+                    thread.add(ChatMessage(trimmed, true, timeStr))
                     val idx = friends.indexOfFirst { it.id == activeFriend.id }
                     if (idx >= 0) {
                         friends[idx] = friends[idx].copy(
                             lastMessage = trimmed,
-                            lastTime = "今",
+                            lastTime = timeStr,
                             unread = 0
                         )
                     }
+                    saveState(context, friends, messagesByFriend)
                 }
             }
         )
@@ -233,7 +357,11 @@ private fun KageRelayApp() {
                                 label = "友達",
                                 selected = currentTab == MainTab.FRIENDS,
                                 icon = { tint ->
-                                    Icon(Icons.Default.People, contentDescription = null, tint = tint)
+                                    Icon(
+                                        imageVector = Icons.Default.People,
+                                        contentDescription = null,
+                                        tint = tint
+                                    )
                                 },
                                 onClick = { currentTab = MainTab.FRIENDS }
                             )
@@ -242,7 +370,11 @@ private fun KageRelayApp() {
                                 label = "トークルーム",
                                 selected = currentTab == MainTab.TALKS,
                                 icon = { tint ->
-                                    Icon(Icons.Default.ChatBubble, contentDescription = null, tint = tint)
+                                    Icon(
+                                        imageVector = Icons.Default.ChatBubble,
+                                        contentDescription = null,
+                                        tint = tint
+                                    )
                                 },
                                 onClick = { currentTab = MainTab.TALKS }
                             )
@@ -251,7 +383,11 @@ private fun KageRelayApp() {
                                 label = "設定",
                                 selected = currentTab == MainTab.SETTINGS,
                                 icon = { tint ->
-                                    Icon(Icons.Default.Settings, contentDescription = null, tint = tint)
+                                    Icon(
+                                        imageVector = Icons.Default.Settings,
+                                        contentDescription = null,
+                                        tint = tint
+                                    )
                                 },
                                 onClick = { currentTab = MainTab.SETTINGS }
                             )
@@ -270,7 +406,10 @@ private fun KageRelayApp() {
                         friends = friends,
                         onOpenChat = { friend ->
                             val idx = friends.indexOfFirst { it.id == friend.id }
-                            if (idx >= 0) friends[idx] = friends[idx].copy(unread = 0)
+                            if (idx >= 0) {
+                                friends[idx] = friends[idx].copy(unread = 0)
+                                saveState(context, friends, messagesByFriend)
+                            }
                             activeChatFriendId = friend.id
                         }
                     )
@@ -278,7 +417,10 @@ private fun KageRelayApp() {
                         friends = friends,
                         onOpenChat = { friend ->
                             val idx = friends.indexOfFirst { it.id == friend.id }
-                            if (idx >= 0) friends[idx] = friends[idx].copy(unread = 0)
+                            if (idx >= 0) {
+                                friends[idx] = friends[idx].copy(unread = 0)
+                                saveState(context, friends, messagesByFriend)
+                            }
                             activeChatFriendId = friend.id
                         }
                     )
@@ -384,6 +526,7 @@ private fun KageRelayApp() {
                             val display = tempName.trim().ifEmpty { code }
                             if (friends.none { it.id == code }) {
                                 friends.add(0, FriendItem(code, display, "まだメッセージはありません", "", 0))
+                                saveState(context, friends, messagesByFriend)
                             }
                             showAddSheet = false
                         }
@@ -421,6 +564,7 @@ private fun TabItem(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = tint,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -606,7 +750,7 @@ private fun ChatRoomScreen(
                     OutlinedTextField(
                         value = draft,
                         onValueChange = { draft = it },
-                        placeholder = { Text("メッセージ（MVP1仮）", color = TextMuted) },
+                        placeholder = { Text("メッセージ（MVP1.5）", color = TextMuted) },
                         modifier = Modifier.weight(1f),
                         maxLines = 4,
                         shape = RoundedCornerShape(20.dp),
