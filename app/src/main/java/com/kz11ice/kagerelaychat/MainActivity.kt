@@ -1,0 +1,692 @@
+package com.kz11ice.kagerelaychat
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+
+private val BgDark = Color(0xFF14191F)
+private val SurfaceDark = Color(0xFF1E242B)
+private val AccentTeal = Color(0xFF38BDF8)
+private val BubbleMine = Color(0xFF1E4E68)
+private val BubblePeer = Color(0xFF28313B)
+private val TextPrimary = Color(0xFFE6EDF3)
+private val TextMuted = Color(0xFF9AA7B2)
+
+private enum class MainTab(val label: String) {
+    FRIENDS("友達"),
+    TALKS("トークルーム"),
+    SETTINGS("設定")
+}
+
+private data class FriendItem(
+    val id: String,
+    val name: String,
+    val lastMessage: String,
+    val lastTime: String,
+    val unread: Int = 0
+)
+
+private data class ChatMessage(
+    val text: String,
+    val isMine: Boolean,
+    val time: String
+)
+
+private val KageDarkScheme = darkColorScheme(
+    primary = AccentTeal,
+    background = BgDark,
+    surface = SurfaceDark,
+    onBackground = TextPrimary,
+    onSurface = TextPrimary
+)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = KageDarkScheme) {
+                KageRelayApp()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun KageRelayApp() {
+    val context = LocalContext.current
+    val myInviteCode = remember { "KR-8A4M-92X1" }
+
+    var currentTab by remember { mutableStateOf(MainTab.TALKS) }
+    var activeChatFriendId by remember { mutableStateOf<String?>(null) }
+    var showAddSheet by remember { mutableStateOf(false) }
+    var copiedNotice by remember { mutableStateOf(false) }
+
+    val friends = remember {
+        mutableStateListOf(
+            FriendItem("KR-1001", "Aoi", "了解、後でまた送るね", "14:20", 1),
+            FriendItem("KR-2044", "Ren", "疎通テストOK", "昨日", 0)
+        )
+    }
+
+    val messagesByFriend = remember {
+        mutableMapOf(
+            "KR-1001" to mutableStateListOf(
+                ChatMessage("テスト送信できた？", true, "14:18"),
+                ChatMessage("了解、後でまた送るね", false, "14:20")
+            ),
+            "KR-2044" to mutableStateListOf(
+                ChatMessage("疎通テストOK", false, "昨日")
+            )
+        )
+    }
+
+    val activeFriend = friends.firstOrNull { it.id == activeChatFriendId }
+
+    if (activeFriend != null) {
+        BackHandler {
+            activeChatFriendId = null
+            currentTab = MainTab.TALKS
+        }
+        val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableStateListOf() }
+        ChatRoomScreen(
+            friend = activeFriend,
+            messages = thread,
+            onBack = {
+                activeChatFriendId = null
+                currentTab = MainTab.TALKS
+            },
+            onSend = { text ->
+                val trimmed = text.trim()
+                if (trimmed.isNotEmpty()) {
+                    thread.add(ChatMessage(trimmed, true, "今"))
+                    val idx = friends.indexOfFirst { it.id == activeFriend.id }
+                    if (idx >= 0) {
+                        friends[idx] = friends[idx].copy(
+                            lastMessage = trimmed,
+                            lastTime = "今",
+                            unread = 0
+                        )
+                    }
+                }
+            }
+        )
+    } else {
+        Scaffold(
+            containerColor = BgDark,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            topBar = {
+                Surface(
+                    color = SurfaceDark,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = currentTab.label,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        if (currentTab == MainTab.FRIENDS) {
+                            IconButton(onClick = {
+                                copiedNotice = false
+                                showAddSheet = true
+                            }) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "友達追加",
+                                    tint = AccentTeal
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            bottomBar = {
+                Surface(
+                    color = SurfaceDark,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                ) {
+                    Column {
+                        HorizontalDivider(color = Color(0xFF2B343F), thickness = 1.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(60.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TabItem(
+                                modifier = Modifier.weight(1f),
+                                label = "友達",
+                                selected = currentTab == MainTab.FRIENDS,
+                                icon = { tint ->
+                                    Icon(Icons.Default.People, contentDescription = null, tint = tint)
+                                },
+                                onClick = { currentTab = MainTab.FRIENDS }
+                            )
+                            TabItem(
+                                modifier = Modifier.weight(1f),
+                                label = "トークルーム",
+                                selected = currentTab == MainTab.TALKS,
+                                icon = { tint ->
+                                    Icon(Icons.Default.ChatBubble, contentDescription = null, tint = tint)
+                                },
+                                onClick = { currentTab = MainTab.TALKS }
+                            )
+                            TabItem(
+                                modifier = Modifier.weight(1f),
+                                label = "設定",
+                                selected = currentTab == MainTab.SETTINGS,
+                                icon = { tint ->
+                                    Icon(Icons.Default.Settings, contentDescription = null, tint = tint)
+                                },
+                                onClick = { currentTab = MainTab.SETTINGS }
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                when (currentTab) {
+                    MainTab.FRIENDS -> FriendsTab(
+                        friends = friends,
+                        onOpenChat = { friend ->
+                            val idx = friends.indexOfFirst { it.id == friend.id }
+                            if (idx >= 0) friends[idx] = friends[idx].copy(unread = 0)
+                            activeChatFriendId = friend.id
+                        }
+                    )
+                    MainTab.TALKS -> TalksTab(
+                        friends = friends,
+                        onOpenChat = { friend ->
+                            val idx = friends.indexOfFirst { it.id == friend.id }
+                            if (idx >= 0) friends[idx] = friends[idx].copy(unread = 0)
+                            activeChatFriendId = friend.id
+                        }
+                    )
+                    MainTab.SETTINGS -> SettingsTab()
+                }
+            }
+        }
+    }
+
+    if (showAddSheet) {
+        var pasteCode by remember { mutableStateOf("") }
+        var tempName by remember { mutableStateOf("") }
+
+        ModalBottomSheet(
+            onDismissRequest = { showAddSheet = false },
+            containerColor = SurfaceDark,
+            contentColor = TextPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "自分の招待コード（仮QR枠）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Surface(
+                    color = BgDark,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Color(0xFF2F3A46)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(112.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF232C36)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("QR枠", color = TextMuted, fontWeight = FontWeight.Medium)
+                        }
+                        Text(
+                            text = myInviteCode,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Button(
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
+                                copiedNotice = true
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (copiedNotice) "コピー済み" else "コードをコピー")
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = Color(0xFF2B343F))
+                Text(
+                    text = "相手のコードを貼って仮追加",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                OutlinedTextField(
+                    value = tempName,
+                    onValueChange = { tempName = it },
+                    label = { Text("表示名（任意）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AccentTeal,
+                        unfocusedBorderColor = Color(0xFF394452)
+                    )
+                )
+                OutlinedTextField(
+                    value = pasteCode,
+                    onValueChange = { pasteCode = it },
+                    label = { Text("招待コード / ID を貼り付け") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AccentTeal,
+                        unfocusedBorderColor = Color(0xFF394452)
+                    )
+                )
+                Button(
+                    onClick = {
+                        val code = pasteCode.trim()
+                        if (code.isNotEmpty()) {
+                            val display = tempName.trim().ifEmpty { code }
+                            if (friends.none { it.id == code }) {
+                                friends.add(0, FriendItem(code, display, "まだメッセージはありません", "", 0))
+                            }
+                            showAddSheet = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = BubbleMine, contentColor = TextPrimary)
+                ) {
+                    Text("仮登録する")
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabItem(
+    modifier: Modifier,
+    label: String,
+    selected: Boolean,
+    icon: @Composable (Color) -> Unit,
+    onClick: () -> Unit
+) {
+    val tint = if (selected) AccentTeal else TextMuted
+    Column(
+        modifier = modifier
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        icon(tint)
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun FriendsTab(
+    friends: List<FriendItem>,
+    onOpenChat: (FriendItem) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp)
+    ) {
+        items(friends, key = { it.id }) { friend ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenChat(friend) }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AvatarCircle(name = friend.name)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(friend.name, color = TextPrimary, fontWeight = FontWeight.Medium)
+                    Text(friend.id, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730), modifier = Modifier.padding(start = 68.dp))
+        }
+    }
+}
+
+@Composable
+private fun TalksTab(
+    friends: List<FriendItem>,
+    onOpenChat: (FriendItem) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp)
+    ) {
+        items(friends, key = { it.id }) { friend ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenChat(friend) }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AvatarCircle(name = friend.name)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Text(friend.lastTime, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = friend.lastMessage,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (friend.unread > 0) {
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(AccentTeal)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = friend.unread.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = BgDark,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730), modifier = Modifier.padding(start = 68.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsTab() {
+    val placeholders = listOf(
+        "中継サーバーURL（未設定・後で追加）" to "Cloudflare Workers のエンドポイント枠",
+        "鍵・ID管理（未設定・後で追加）" to "暗号化・バックアップの拡張枠",
+        "表示・追加機能（未設定・後で追加）" to "将来のオプションをぶら下げる空枠"
+    )
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp)
+    ) {
+        items(placeholders) { (title, subtitle) ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            ) {
+                Text(title, color = TextPrimary, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(2.dp))
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+    }
+}
+
+@Composable
+private fun ChatRoomScreen(
+    friend: FriendItem,
+    messages: List<ChatMessage>,
+    onBack: () -> Unit,
+    onSend: (String) -> Unit
+) {
+    var draft by remember { mutableStateOf("") }
+
+    Scaffold(
+        containerColor = BgDark,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            Surface(
+                color = SurfaceDark,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "戻る",
+                            tint = TextPrimary
+                        )
+                    }
+                    AvatarCircle(name = friend.name)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Text(friend.id, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    }
+                }
+            }
+        },
+        bottomBar = {
+            Surface(
+                color = SurfaceDark,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        placeholder = { Text("メッセージ（MVP1仮）", color = TextMuted) },
+                        modifier = Modifier.weight(1f),
+                        maxLines = 4,
+                        shape = RoundedCornerShape(20.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentTeal,
+                            unfocusedBorderColor = Color(0xFF394452),
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    IconButton(
+                        onClick = {
+                            if (draft.isNotBlank()) {
+                                onSend(draft)
+                                draft = ""
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(AccentTeal)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "送信",
+                            tint = BgDark
+                        )
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(messages) { msg ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start
+                ) {
+                    Surface(
+                        color = if (msg.isMine) BubbleMine else BubblePeer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.padding(
+                            start = if (msg.isMine) 56.dp else 0.dp,
+                            end = if (msg.isMine) 0.dp else 56.dp
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Text(msg.text, color = TextPrimary)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = msg.time,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted,
+                                modifier = Modifier.align(Alignment.End)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AvatarCircle(name: String) {
+    val initial = name.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(Color(0xFF2B3642)),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(initial, color = AccentTeal, fontWeight = FontWeight.Bold)
+    }
+}
