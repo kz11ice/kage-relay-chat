@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,8 +17,10 @@ import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -73,6 +76,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -175,6 +179,8 @@ private const val KEY_AUTH_TOKENS = "friend_auth_tokens_v1"
 private const val KEY_SELF_EC_PRIV = "self_ec_priv_v1"
 private const val KEY_SELF_EC_PUB = "self_ec_pub_v1"
 private const val KEY_PEER_PUBKEYS = "peer_ec_pubkeys_v1"
+private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
+private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
 
 private val networkExecutor = Executors.newSingleThreadExecutor()
 private val mainHandler = Handler(Looper.getMainLooper())
@@ -201,7 +207,13 @@ private fun ensureNotificationChannel(context: Context) {
     }
 }
 
-private fun showLocalNotification(context: Context, title: String, body: String, notifyId: Int) {
+private fun showLocalNotification(
+    context: Context,
+    title: String,
+    body: String,
+    notifyId: Int,
+    showPreview: Boolean
+) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val granted = context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
@@ -217,6 +229,7 @@ private fun showLocalNotification(context: Context, title: String, body: String,
         intent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
+    val displayBody = if (showPreview) body else "新着メッセージがあります"
     val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         Notification.Builder(context, NOTIF_CHANNEL_ID)
     } else {
@@ -225,14 +238,42 @@ private fun showLocalNotification(context: Context, title: String, body: String,
     }
     val notification = builder
         .setSmallIcon(R.drawable.app_icon)
-        .setContentTitle(title)
-        .setContentText(body)
+        .setContentTitle(if (showPreview) title else "KageRelay")
+        .setContentText(displayBody)
         .setAutoCancel(true)
         .setContentIntent(pi)
         .build()
 
     val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     nm.notify(notifyId, notification)
+}
+
+private fun saveJpegToGallery(context: Context, jpegBytes: ByteArray): Boolean {
+    return try {
+        val fileName = "KageRelay_${System.currentTimeMillis()}.jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/KageRelay")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+        resolver.openOutputStream(uri)?.use { out ->
+            out.write(jpegBytes)
+            out.flush()
+        } ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        }
+        true
+    } catch (_: Exception) {
+        false
+    }
 }
 
 private fun nowTimeString(): String =
@@ -372,7 +413,6 @@ private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainTex
 private fun decryptFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): String? =
     decryptBytesFromPeer(selfPrivate, peerPubB64, ivB64, ctB64)?.toString(Charsets.UTF_8)
 
-// ギャラリーへ保存せず、送信前だけメモリ上で縮小＆JPEG圧縮する（端末保存なし）
 private fun compressUriToJpegBytes(context: Context, uri: android.net.Uri, maxSide: Int = 900, quality: Int = 70): ByteArray? {
     return try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -668,6 +708,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun KageRelayApp() {
     val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+
+    var savePhotosEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_SAVE_PHOTOS, false)) }
+    var notifPreviewEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_NOTIF_PREVIEW, true)) }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -765,7 +809,13 @@ private fun KageRelayApp() {
                             val fromPub = json.optString("pubKey", "")
                             if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
                                 pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
-                                showLocalNotification(context, "友達申請", "${fromName}から申請が届きました", fromId.hashCode())
+                                showLocalNotification(
+                                    context,
+                                    "友達申請",
+                                    "${fromName}から申請が届きました",
+                                    fromId.hashCode(),
+                                    notifPreviewEnabled
+                                )
                                 changed = true
                             }
                         }
@@ -806,8 +856,10 @@ private fun KageRelayApp() {
                             val timeStr = nowTimeString()
                             val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
                             if (decBytes != null) {
+                                val saved = if (savePhotosEnabled) saveJpegToGallery(context, decBytes) else false
+                                val label = if (saved) "写真（保存済み）" else "写真（保存なし）"
                                 val imgB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
-                                thread.add(ChatMessage("写真（保存なし）", false, timeStr, imageB64 = imgB64))
+                                thread.add(ChatMessage(label, false, timeStr, imageB64 = imgB64))
                                 messagesVersion += 1
                                 val idx = friends.indexOfFirst { it.id == fromId }
                                 val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
@@ -820,7 +872,13 @@ private fun KageRelayApp() {
                                     )
                                 }
                                 if (activeChatFriendId != fromId) {
-                                    showLocalNotification(context, senderName, "写真が届きました", fromId.hashCode())
+                                    showLocalNotification(
+                                        context,
+                                        senderName,
+                                        "写真が届きました",
+                                        fromId.hashCode(),
+                                        notifPreviewEnabled
+                                    )
                                 }
                             } else {
                                 thread.add(ChatMessage("[写真復号不可]", false, timeStr))
@@ -857,7 +915,13 @@ private fun KageRelayApp() {
                                 )
                             }
                             if (activeChatFriendId != fromId) {
-                                showLocalNotification(context, senderName, text, fromId.hashCode())
+                                showLocalNotification(
+                                    context,
+                                    senderName,
+                                    text,
+                                    fromId.hashCode(),
+                                    notifPreviewEnabled
+                                )
                             }
                             changed = true
                         }
@@ -884,7 +948,13 @@ private fun KageRelayApp() {
                                     )
                                 }
                                 if (activeChatFriendId != fromId) {
-                                    showLocalNotification(context, senderName, text, fromId.hashCode())
+                                    showLocalNotification(
+                                        context,
+                                        senderName,
+                                        text,
+                                        fromId.hashCode(),
+                                        notifPreviewEnabled
+                                    )
                                 }
                                 changed = true
                             }
@@ -1160,6 +1230,16 @@ private fun KageRelayApp() {
                     MainTab.SETTINGS -> SettingsTab(
                         selfId = myInviteCode,
                         friendCount = friends.size,
+                        savePhotosEnabled = savePhotosEnabled,
+                        notifPreviewEnabled = notifPreviewEnabled,
+                        onToggleSavePhotos = { enabled ->
+                            savePhotosEnabled = enabled
+                            prefs.edit().putBoolean(KEY_SAVE_PHOTOS, enabled).apply()
+                        },
+                        onToggleNotifPreview = { enabled ->
+                            notifPreviewEnabled = enabled
+                            prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
+                        },
                         onRegenerateId = {
                             myInviteCode = regenerateSelfId(context)
                             copiedNotice = false
@@ -1517,6 +1597,10 @@ private fun TalksTab(
 private fun SettingsTab(
     selfId: String,
     friendCount: Int,
+    savePhotosEnabled: Boolean,
+    notifPreviewEnabled: Boolean,
+    onToggleSavePhotos: (Boolean) -> Unit,
+    onToggleNotifPreview: (Boolean) -> Unit,
     onRegenerateId: () -> Unit,
     onCopyId: () -> Unit
 ) {
@@ -1563,6 +1647,52 @@ private fun SettingsTab(
                         color = TextMuted
                     )
                 }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("受信写真を端末に保存", color = TextPrimary, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = if (savePhotosEnabled) "ON（Pictures/KageRelay に保存）" else "OFF（アプリ内表示のみ）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                }
+                Switch(
+                    checked = savePhotosEnabled,
+                    onCheckedChange = onToggleSavePhotos
+                )
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("通知プレビューを表示", color = TextPrimary, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = if (notifPreviewEnabled) "ON（送信者名と本文を表示）" else "OFF（内容を隠す）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                }
+                Switch(
+                    checked = notifPreviewEnabled,
+                    onCheckedChange = onToggleNotifPreview
+                )
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
