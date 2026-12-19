@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -70,12 +72,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 private val BgDark = Color(0xFF14191F)
 private val SurfaceDark = Color(0xFF1E242B)
@@ -84,6 +94,8 @@ private val BubbleMine = Color(0xFF1E4E68)
 private val BubblePeer = Color(0xFF28313B)
 private val TextPrimary = Color(0xFFE6EDF3)
 private val TextMuted = Color(0xFF9AA7B2)
+
+private const val RELAY_BASE_URL = "https://kage-relay-chat.anonymous-jp1306.workers.dev"
 
 private enum class MainTab(val label: String) {
     FRIENDS("友達"),
@@ -97,6 +109,12 @@ private data class FriendItem(
     val lastMessage: String,
     val lastTime: String,
     val unread: Int = 0
+)
+
+private data class PendingRequest(
+    val fromId: String,
+    val fromName: String,
+    val time: String
 )
 
 private data class ChatMessage(
@@ -117,6 +135,9 @@ private const val PREFS_NAME = "kage_relay_mvp15_prefs"
 private const val KEY_STATE_JSON = "state_json"
 private const val KEY_SELF_ID = "self_box_id_v1"
 private const val KEY_AUTH_TOKENS = "friend_auth_tokens_v1"
+
+private val networkExecutor = Executors.newSingleThreadExecutor()
+private val mainHandler = Handler(Looper.getMainLooper())
 
 private fun nowTimeString(): String =
     SimpleDateFormat("HH:mm", Locale.JAPAN).format(Date())
@@ -184,10 +205,86 @@ private fun saveAuthTokens(context: Context, tokens: Map<String, String>) {
         .apply()
 }
 
+private fun sendRelayPacket(
+    toId: String,
+    bodyJson: JSONObject,
+    onResult: (Boolean) -> Unit
+) {
+    networkExecutor.execute {
+        var ok = false
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL("$RELAY_BASE_URL/send")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            val payload = JSONObject().apply {
+                put("to", toId)
+                put("body", bodyJson.toString())
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payload.toString())
+                writer.flush()
+            }
+            ok = conn.responseCode in 200..299
+        } catch (_: Exception) {
+            ok = false
+        } finally {
+            conn?.disconnect()
+        }
+        mainHandler.post { onResult(ok) }
+    }
+}
+
+private fun pollRelayPackets(
+    boxId: String,
+    onMessages: (List<String>) -> Unit
+) {
+    networkExecutor.execute {
+        val bodies = mutableListOf<String>()
+        var conn: HttpURLConnection? = null
+        try {
+            val encoded = URLEncoder.encode(boxId, "UTF-8")
+            val url = URL("$RELAY_BASE_URL/poll?box=$encoded")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+            }
+            if (conn.responseCode in 200..299) {
+                val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use {
+                    it.readText()
+                }
+                val root = JSONObject(text)
+                val arr = root.optJSONArray("messages")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val b = item.optString("body", "")
+                        if (b.isNotBlank()) bodies.add(b)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // 通信失敗時は次のポーリングで再試行
+        } finally {
+            conn?.disconnect()
+        }
+        if (bodies.isNotEmpty()) {
+            mainHandler.post { onMessages(bodies) }
+        }
+    }
+}
+
 private fun saveState(
     context: Context,
     friends: List<FriendItem>,
-    messagesByFriend: Map<String, List<ChatMessage>>
+    messagesByFriend: Map<String, List<ChatMessage>>,
+    pendingRequests: List<PendingRequest>
 ) {
     val root = JSONObject()
     val friendsArr = JSONArray()
@@ -203,6 +300,18 @@ private fun saveState(
         )
     }
     root.put("friends", friendsArr)
+
+    val pendingArr = JSONArray()
+    pendingRequests.forEach { p ->
+        pendingArr.put(
+            JSONObject().apply {
+                put("fromId", p.fromId)
+                put("fromName", p.fromName)
+                put("time", p.time)
+            }
+        )
+    }
+    root.put("pendingRequests", pendingArr)
 
     val msgsObj = JSONObject()
     messagesByFriend.forEach { (friendId, list) ->
@@ -226,9 +335,13 @@ private fun saveState(
         .apply()
 }
 
-private fun loadState(
-    context: Context
-): Pair<List<FriendItem>, Map<String, List<ChatMessage>>>? {
+private data class LoadedState(
+    val friends: List<FriendItem>,
+    val messagesByFriend: Map<String, List<ChatMessage>>,
+    val pendingRequests: List<PendingRequest>
+)
+
+private fun loadState(context: Context): LoadedState? {
     val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .getString(KEY_STATE_JSON, null) ?: return null
     return try {
@@ -246,6 +359,21 @@ private fun loadState(
                     unread = o.optInt("unread", 0)
                 )
             )
+        }
+
+        val pendingList = mutableListOf<PendingRequest>()
+        val pendingArr = root.optJSONArray("pendingRequests")
+        if (pendingArr != null) {
+            for (i in 0 until pendingArr.length()) {
+                val p = pendingArr.getJSONObject(i)
+                pendingList.add(
+                    PendingRequest(
+                        fromId = p.getString("fromId"),
+                        fromName = p.optString("fromName", p.getString("fromId")),
+                        time = p.optString("time", "")
+                    )
+                )
+            }
         }
 
         val msgsObj = root.optJSONObject("messages") ?: JSONObject()
@@ -267,7 +395,7 @@ private fun loadState(
             }
             messagesByFriend[k] = list
         }
-        friends to messagesByFriend
+        LoadedState(friends, messagesByFriend, pendingList)
     } catch (_: Exception) {
         null
     }
@@ -301,8 +429,8 @@ private fun KageRelayApp() {
 
     val friends = remember {
         mutableStateListOf<FriendItem>().apply {
-            if (loaded != null && loaded.first.isNotEmpty()) {
-                addAll(loaded.first)
+            if (loaded != null && loaded.friends.isNotEmpty()) {
+                addAll(loaded.friends)
             } else {
                 add(FriendItem("KR-1001", "Aoi", "了解、後でまた送るね", "14:20", 1))
                 add(FriendItem("KR-2044", "Ren", "疎通テストOK", "昨日", 0))
@@ -310,10 +438,18 @@ private fun KageRelayApp() {
         }
     }
 
+    val pendingRequests = remember {
+        mutableStateListOf<PendingRequest>().apply {
+            if (loaded != null) {
+                addAll(loaded.pendingRequests)
+            }
+        }
+    }
+
     val messagesByFriend = remember {
         mutableMapOf<String, MutableList<ChatMessage>>().apply {
             if (loaded != null) {
-                loaded.second.forEach { (k, v) ->
+                loaded.messagesByFriend.forEach { (k, v) ->
                     put(k, v.toMutableList())
                 }
             }
@@ -334,6 +470,84 @@ private fun KageRelayApp() {
                     )
                 )
             }
+        }
+    }
+
+    // 3秒ごとに自分の受信箱（myInviteCode）をポーリングして申請・承認・メッセージを取り込む
+    LaunchedEffect(myInviteCode) {
+        while (true) {
+            pollRelayPackets(myInviteCode) { rawBodies ->
+                var changed = false
+                rawBodies.forEach { raw ->
+                    val json = try {
+                        JSONObject(raw)
+                    } catch (_: Exception) {
+                        null
+                    } ?: return@forEach
+
+                    val type = json.optString("type", "")
+                    val fromId = normalizeId(json.optString("fromId", ""))
+                    if (fromId.isEmpty() || fromId == myInviteCode) return@forEach
+
+                    when (type) {
+                        "friend_request" -> {
+                            val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                            if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
+                                pendingRequests.add(0, PendingRequest(fromId, fromName, nowTimeString()))
+                                changed = true
+                            }
+                        }
+                        "friend_accept" -> {
+                            val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                            val idx = friends.indexOfFirst { it.id == fromId }
+                            if (idx >= 0) {
+                                friends[idx] = friends[idx].copy(
+                                    lastMessage = "相互追加が完了しました",
+                                    lastTime = nowTimeString()
+                                )
+                            } else {
+                                friends.add(
+                                    0,
+                                    FriendItem(fromId, fromName, "相互追加が完了しました", nowTimeString(), 0)
+                                )
+                            }
+                            if (!authTokens.containsKey(fromId)) {
+                                authTokens[fromId] = generateAuthToken()
+                                saveAuthTokens(context, authTokens)
+                            }
+                            changed = true
+                        }
+                        "msg" -> {
+                            val text = json.optString("text", "")
+                            if (text.isNotBlank()) {
+                                val timeStr = nowTimeString()
+                                val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
+                                thread.add(ChatMessage(text, false, timeStr))
+                                messagesVersion += 1
+                                val idx = friends.indexOfFirst { it.id == fromId }
+                                if (idx >= 0) {
+                                    val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
+                                    friends[idx] = friends[idx].copy(
+                                        lastMessage = text,
+                                        lastTime = timeStr,
+                                        unread = unread
+                                    )
+                                } else {
+                                    friends.add(
+                                        0,
+                                        FriendItem(fromId, "Friend-${fromId.takeLast(4)}", text, timeStr, 1)
+                                    )
+                                }
+                                changed = true
+                            }
+                        }
+                    }
+                }
+                if (changed) {
+                    saveState(context, friends, messagesByFriend, pendingRequests)
+                }
+            }
+            delay(3000)
         }
     }
 
@@ -369,7 +583,14 @@ private fun KageRelayApp() {
                             unread = 0
                         )
                     }
-                    saveState(context, friends, messagesByFriend)
+                    saveState(context, friends, messagesByFriend, pendingRequests)
+
+                    val packet = JSONObject().apply {
+                        put("type", "msg")
+                        put("fromId", myInviteCode)
+                        put("text", trimmed)
+                    }
+                    sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
                 }
             }
         )
@@ -480,11 +701,36 @@ private fun KageRelayApp() {
                 when (currentTab) {
                     MainTab.FRIENDS -> FriendsTab(
                         friends = friends,
+                        pendingRequests = pendingRequests,
+                        onApprove = { req ->
+                            pendingRequests.removeAll { it.fromId == req.fromId }
+                            if (friends.none { it.id == req.fromId }) {
+                                friends.add(
+                                    0,
+                                    FriendItem(req.fromId, req.fromName, "承認して相互追加しました", nowTimeString(), 0)
+                                )
+                            }
+                            if (!authTokens.containsKey(req.fromId)) {
+                                authTokens[req.fromId] = generateAuthToken()
+                                saveAuthTokens(context, authTokens)
+                            }
+                            saveState(context, friends, messagesByFriend, pendingRequests)
+                            val acceptPacket = JSONObject().apply {
+                                put("type", "friend_accept")
+                                put("fromId", myInviteCode)
+                                put("fromName", "Friend-${myInviteCode.takeLast(4)}")
+                            }
+                            sendRelayPacket(req.fromId, acceptPacket) { /* 承認返信完了 */ }
+                        },
+                        onReject = { req ->
+                            pendingRequests.removeAll { it.fromId == req.fromId }
+                            saveState(context, friends, messagesByFriend, pendingRequests)
+                        },
                         onOpenChat = { friend ->
                             val idx = friends.indexOfFirst { it.id == friend.id }
                             if (idx >= 0) {
                                 friends[idx] = friends[idx].copy(unread = 0)
-                                saveState(context, friends, messagesByFriend)
+                                saveState(context, friends, messagesByFriend, pendingRequests)
                             }
                             activeChatFriendId = friend.id
                         }
@@ -495,7 +741,7 @@ private fun KageRelayApp() {
                             val idx = friends.indexOfFirst { it.id == friend.id }
                             if (idx >= 0) {
                                 friends[idx] = friends[idx].copy(unread = 0)
-                                saveState(context, friends, messagesByFriend)
+                                saveState(context, friends, messagesByFriend, pendingRequests)
                             }
                             activeChatFriendId = friend.id
                         }
@@ -592,7 +838,7 @@ private fun KageRelayApp() {
 
                 HorizontalDivider(color = Color(0xFF2B343F))
                 Text(
-                    text = "相手のIDを貼って友達認証・紐付け",
+                    text = "相手のIDを貼って申請する",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -644,11 +890,22 @@ private fun KageRelayApp() {
                                     saveAuthTokens(context, authTokens)
                                 }
                                 val updated = friends.toMutableList().apply {
-                                    add(0, FriendItem(code, display, "認証完了・まだメッセージはありません", "", 0))
+                                    add(0, FriendItem(code, display, "申請中（相手の承認待ち）", nowTimeString(), 0))
                                 }
                                 friends.clear()
                                 friends.addAll(updated)
-                                saveState(context, friends, messagesByFriend)
+                                saveState(context, friends, messagesByFriend, pendingRequests)
+
+                                val reqPacket = JSONObject().apply {
+                                    put("type", "friend_request")
+                                    put("fromId", myInviteCode)
+                                    put("fromName", "Friend-${myInviteCode.takeLast(4)}")
+                                }
+                                sendRelayPacket(code, reqPacket) { ok ->
+                                    if (!ok) {
+                                        // オフライン等の場合でも一覧には申請中として残る
+                                    }
+                                }
                                 showAddSheet = false
                             }
                         }
@@ -656,7 +913,7 @@ private fun KageRelayApp() {
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = BubbleMine, contentColor = TextPrimary)
                 ) {
-                    Text("認証して友達追加")
+                    Text("申請を送る")
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -696,12 +953,69 @@ private fun TabItem(
 @Composable
 private fun FriendsTab(
     friends: List<FriendItem>,
+    pendingRequests: List<PendingRequest>,
+    onApprove: (PendingRequest) -> Unit,
+    onReject: (PendingRequest) -> Unit,
     onOpenChat: (FriendItem) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(vertical = 8.dp)
     ) {
+        if (pendingRequests.isNotEmpty()) {
+            item {
+                Text(
+                    text = "承認待ちの申請（${pendingRequests.size}件）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AccentTeal,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+            items(pendingRequests, key = { "req-${it.fromId}" }) { req ->
+                Surface(
+                    color = SurfaceDark,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AvatarCircle(name = req.fromName)
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(req.fromName, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                            Text(req.fromId, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Button(
+                            onClick = { onApprove(req) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
+                        ) {
+                            Text("承認", style = MaterialTheme.typography.labelMedium)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Button(
+                            onClick = { onReject(req) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = BubblePeer, contentColor = TextPrimary)
+                        ) {
+                            Text("拒否", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+            item {
+                Spacer(Modifier.height(6.dp))
+                HorizontalDivider(color = Color(0xFF2B343F))
+            }
+        }
         items(friends, key = { it.id }) { friend ->
             Row(
                 modifier = Modifier
@@ -848,7 +1162,7 @@ private fun SettingsTab(
             ) {
                 Text("認証済み友達数: ${friendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(2.dp))
-                Text("重複IDの上書き防止・自分IDブロック有効", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                Text("リレー通信: $RELAY_BASE_URL", style = MaterialTheme.typography.bodySmall, color = TextMuted)
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
