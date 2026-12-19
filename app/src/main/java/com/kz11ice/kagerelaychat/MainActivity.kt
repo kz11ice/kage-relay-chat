@@ -3,14 +3,20 @@ package com.kz11ice.kagerelaychat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +29,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -40,6 +47,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -69,6 +77,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,6 +87,7 @@ import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -134,7 +145,8 @@ private data class PendingRequest(
 private data class ChatMessage(
     val text: String,
     val isMine: Boolean,
-    val time: String
+    val time: String,
+    val imageB64: String? = null
 )
 
 private val KageDarkScheme = darkColorScheme(
@@ -257,14 +269,14 @@ private fun deriveSharedAesKey(selfPrivate: PrivateKey, peerPubB64: String): Sec
     }
 }
 
-private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainText: String): JSONObject? {
+private fun encryptBytesForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainBytes: ByteArray): JSONObject? {
     val key = deriveSharedAesKey(selfPrivate, peerPubB64) ?: return null
     return try {
         val iv = ByteArray(12)
         SecureRandom().nextBytes(iv)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
-        val ct = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        val ct = cipher.doFinal(plainBytes)
         JSONObject().apply {
             put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
             put("ct", Base64.encodeToString(ct, Base64.NO_WRAP))
@@ -274,14 +286,68 @@ private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainTex
     }
 }
 
-private fun decryptFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): String? {
+private fun decryptBytesFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): ByteArray? {
     val key = deriveSharedAesKey(selfPrivate, peerPubB64) ?: return null
     return try {
         val iv = Base64.decode(ivB64, Base64.NO_WRAP)
         val ct = Base64.decode(ctB64, Base64.NO_WRAP)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-        String(cipher.doFinal(ct), Charsets.UTF_8)
+        cipher.doFinal(ct)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainText: String): JSONObject? =
+    encryptBytesForPeer(selfPrivate, peerPubB64, plainText.toByteArray(Charsets.UTF_8))
+
+private fun decryptFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): String? =
+    decryptBytesFromPeer(selfPrivate, peerPubB64, ivB64, ctB64)?.toString(Charsets.UTF_8)
+
+// ギャラリーへ保存せず、送信前だけメモリ上で縮小＆JPEG圧縮する（端末保存なし）
+private fun compressUriToJpegBytes(context: Context, uri: android.net.Uri, maxSide: Int = 900, quality: Int = 70): ByteArray? {
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+
+        var sample = 1
+        while (w / sample > maxSide * 2 || h / sample > maxSide * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val rawBmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            ?: return null
+
+        val scale = minOf(1f, maxSide.toFloat() / maxOf(rawBmp.width, rawBmp.height).toFloat())
+        val resized = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                rawBmp,
+                (rawBmp.width * scale).toInt().coerceAtLeast(1),
+                (rawBmp.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            rawBmp
+        }
+        val out = ByteArrayOutputStream()
+        resized.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        if (resized !== rawBmp) resized.recycle()
+        rawBmp.recycle()
+        out.toByteArray()
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun decodeBitmapBase64(b64: String?): Bitmap? {
+    if (b64.isNullOrBlank()) return null
+    return try {
+        val bytes = Base64.decode(b64, Base64.NO_WRAP)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
     } catch (_: Exception) {
         null
     }
@@ -437,6 +503,7 @@ private fun saveState(
                     put("text", m.text)
                     put("isMine", m.isMine)
                     put("time", m.time)
+                    if (!m.imageB64.isNullOrBlank()) put("img", m.imageB64)
                 }
             )
         }
@@ -505,7 +572,8 @@ private fun loadState(context: Context): LoadedState? {
                     ChatMessage(
                         text = m.getString("text"),
                         isMine = m.optBoolean("isMine", true),
-                        time = m.optString("time", "")
+                        time = m.optString("time", ""),
+                        imageB64 = m.optString("img", "").ifBlank { null }
                     )
                 )
             }
@@ -593,7 +661,7 @@ private fun KageRelayApp() {
         }
     }
 
-    // 3秒ごとに自分の受信箱（myInviteCode）をポーリングして申請・承認・E2EEメッセージを取り込む
+    // 3秒ごとに自分の受信箱（myInviteCode）をポーリングして申請・承認・E2EEメッセージ/写真を取り込む
     LaunchedEffect(myInviteCode) {
         while (true) {
             pollRelayPackets(myInviteCode) { rawBodies ->
@@ -640,6 +708,36 @@ private fun KageRelayApp() {
                             if (!authTokens.containsKey(fromId)) {
                                 authTokens[fromId] = generateAuthToken()
                                 saveAuthTokens(context, authTokens)
+                            }
+                            changed = true
+                        }
+                        "img_e2ee" -> {
+                            val peerPub = peerPubKeys[fromId]
+                            val iv = json.optString("iv", "")
+                            val ct = json.optString("ct", "")
+                            val decBytes = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
+                                decryptBytesFromPeer(myPrivateKey, peerPub, iv, ct)
+                            } else {
+                                null
+                            }
+                            val timeStr = nowTimeString()
+                            val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
+                            if (decBytes != null) {
+                                val imgB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
+                                thread.add(ChatMessage("写真（保存なし）", false, timeStr, imageB64 = imgB64))
+                                messagesVersion += 1
+                                val idx = friends.indexOfFirst { it.id == fromId }
+                                if (idx >= 0) {
+                                    val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
+                                    friends[idx] = friends[idx].copy(
+                                        lastMessage = "[写真]",
+                                        lastTime = timeStr,
+                                        unread = unread
+                                    )
+                                }
+                            } else {
+                                thread.add(ChatMessage("[写真復号不可]", false, timeStr))
+                                messagesVersion += 1
                             }
                             changed = true
                         }
@@ -716,12 +814,42 @@ private fun KageRelayApp() {
         val threadSnapshot = remember(activeFriend.id, messagesVersion) {
             messagesByFriend[activeFriend.id].orEmpty().toList()
         }
+        val photoPicker = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.PickVisualMedia()
+        ) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            val peerPub = peerPubKeys[activeFriend.id] ?: return@rememberLauncherForActivityResult
+            val jpegBytes = compressUriToJpegBytes(context, uri) ?: return@rememberLauncherForActivityResult
+            val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes) ?: return@rememberLauncherForActivityResult
+            val timeStr = nowTimeString()
+            val imgB64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+            val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
+            thread.add(ChatMessage("写真（保存なし）", true, timeStr, imageB64 = imgB64))
+            messagesVersion += 1
+            val idx = friends.indexOfFirst { it.id == activeFriend.id }
+            if (idx >= 0) {
+                friends[idx] = friends[idx].copy(lastMessage = "[写真]", lastTime = timeStr, unread = 0)
+            }
+            saveState(context, friends, messagesByFriend, pendingRequests)
+
+            val packet = JSONObject().apply {
+                put("type", "img_e2ee")
+                put("fromId", myInviteCode)
+                put("iv", enc.optString("iv", ""))
+                put("ct", enc.optString("ct", ""))
+            }
+            sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
+        }
+
         ChatRoomScreen(
             friend = activeFriend,
             messages = threadSnapshot,
             onBack = {
                 activeChatFriendId = null
                 currentTab = MainTab.TALKS
+            },
+            onPickImage = {
+                photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
             onSend = { text ->
                 val trimmed = text.trim()
@@ -1351,7 +1479,7 @@ private fun SettingsTab(
             ) {
                 Text("認証済み友達数: ${friendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(2.dp))
-                Text("リレー通信: $RELAY_BASE_URL（E2EE対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                Text("リレー通信: $RELAY_BASE_URL（E2EE・写真対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
@@ -1363,6 +1491,7 @@ private fun ChatRoomScreen(
     friend: FriendItem,
     messages: List<ChatMessage>,
     onBack: () -> Unit,
+    onPickImage: () -> Unit,
     onSend: (String) -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
@@ -1418,9 +1547,16 @@ private fun ChatRoomScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    IconButton(onClick = onPickImage) {
+                        Icon(
+                            imageVector = Icons.Default.Image,
+                            contentDescription = "写真送信",
+                            tint = AccentTeal
+                        )
+                    }
                     OutlinedTextField(
                         value = draft,
                         onValueChange = { draft = it },
@@ -1435,7 +1571,7 @@ private fun ChatRoomScreen(
                             unfocusedTextColor = TextPrimary
                         )
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
                     IconButton(
                         onClick = {
                             if (draft.isNotBlank()) {
@@ -1467,6 +1603,7 @@ private fun ChatRoomScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(messages) { msg ->
+                val bitmap = remember(msg.imageB64) { decodeBitmapBase64(msg.imageB64) }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start
@@ -1480,6 +1617,18 @@ private fun ChatRoomScreen(
                         )
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 240.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                )
+                                Spacer(Modifier.height(4.dp))
+                            }
                             Text(msg.text, color = TextPrimary)
                             Spacer(Modifier.height(2.dp))
                             Text(
