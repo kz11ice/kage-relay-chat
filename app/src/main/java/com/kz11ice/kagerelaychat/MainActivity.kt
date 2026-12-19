@@ -58,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -634,14 +635,19 @@ private fun KageRelayApp() {
                             code.isEmpty() -> statusMsg = "IDを貼り付けてください"
                             code == myInviteCode -> statusMsg = "自分のIDは追加できません"
                             !isValidRelayId(code) -> statusMsg = "ID形式が正しくありません（KR-...）"
-                            friends.any { it.id == code } -> statusMsg = "すでに登録済みです（上書きしません）"
+                            friends.any { friend -> friend.id == code } ->
+                                statusMsg = "すでに登録済みです（上書きしません）"
                             else -> {
                                 val display = tempName.trim().ifEmpty { "Friend-${code.takeLast(4)}" }
                                 if (!authTokens.containsKey(code)) {
                                     authTokens[code] = generateAuthToken()
                                     saveAuthTokens(context, authTokens)
                                 }
-                                friends.add(0, FriendItem(code, display, "認証完了・まだメッセージはありません", "", 0))
+                                val updated = friends.toMutableList().apply {
+                                    add(0, FriendItem(code, display, "認証完了・まだメッセージはありません", "", 0))
+                                }
+                                friends.clear()
+                                friends.addAll(updated)
                                 saveState(context, friends, messagesByFriend)
                                 showAddSheet = false
                             }
