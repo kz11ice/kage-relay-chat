@@ -9,7 +9,7 @@
         android:label="KageRelay"
         android:roundIcon="@drawable/app_icon"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AppCompat.NoActionBar">
+        android:theme="@style/Theme.KageRelay">
 
         <activity
             android:name=".MainActivity"
