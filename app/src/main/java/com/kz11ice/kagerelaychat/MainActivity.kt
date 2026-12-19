@@ -746,9 +746,6 @@ private fun KageRelayApp() {
         mutableStateListOf<FriendItem>().apply {
             if (loaded != null && loaded.friends.isNotEmpty()) {
                 addAll(loaded.friends)
-            } else {
-                add(FriendItem("KR-1001", "Aoi", "了解、後でまた送るね", "14:20", 1))
-                add(FriendItem("KR-2044", "Ren", "疎通テストOK", "昨日", 0))
             }
         }
     }
@@ -767,23 +764,6 @@ private fun KageRelayApp() {
                 loaded.messagesByFriend.forEach { (k, v) ->
                     put(k, v.toMutableList())
                 }
-            }
-            if (!containsKey("KR-1001")) {
-                put(
-                    "KR-1001",
-                    mutableListOf(
-                        ChatMessage("テスト送信できた？", true, "14:18"),
-                        ChatMessage("了解、後でまた送るね", false, "14:20")
-                    )
-                )
-            }
-            if (!containsKey("KR-2044")) {
-                put(
-                    "KR-2044",
-                    mutableListOf(
-                        ChatMessage("疎通テストOK", false, "昨日")
-                    )
-                )
             }
         }
     }
