@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -39,9 +40,11 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,6 +58,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -81,11 +85,23 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.SecureRandom
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.X509EncodedKeySpec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 private val BgDark = Color(0xFF14191F)
 private val SurfaceDark = Color(0xFF1E242B)
@@ -114,6 +130,7 @@ private data class FriendItem(
 private data class PendingRequest(
     val fromId: String,
     val fromName: String,
+    val fromPubKey: String,
     val time: String
 )
 
@@ -135,6 +152,9 @@ private const val PREFS_NAME = "kage_relay_mvp15_prefs"
 private const val KEY_STATE_JSON = "state_json"
 private const val KEY_SELF_ID = "self_box_id_v1"
 private const val KEY_AUTH_TOKENS = "friend_auth_tokens_v1"
+private const val KEY_SELF_EC_PRIV = "self_ec_priv_v1"
+private const val KEY_SELF_EC_PUB = "self_ec_pub_v1"
+private const val KEY_PEER_PUBKEYS = "peer_ec_pubkeys_v1"
 
 private val networkExecutor = Executors.newSingleThreadExecutor()
 private val mainHandler = Handler(Looper.getMainLooper())
@@ -171,6 +191,103 @@ private fun regenerateSelfId(context: Context): String {
         .putString(KEY_SELF_ID, newId)
         .apply()
     return newId
+}
+
+private fun getOrCreateSelfKeyPair(context: Context): Pair<PrivateKey, String> {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val privB64 = prefs.getString(KEY_SELF_EC_PRIV, null)
+    val pubB64 = prefs.getString(KEY_SELF_EC_PUB, null)
+    if (!privB64.isNullOrBlank() && !pubB64.isNullOrBlank()) {
+        try {
+            val kf = KeyFactory.getInstance("EC")
+            val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(privB64, Base64.NO_WRAP)))
+            return priv to pubB64
+        } catch (_: Exception) {
+            // 再生成へフォールバック
+        }
+    }
+    val kpg = KeyPairGenerator.getInstance("EC")
+    kpg.initialize(ECGenParameterSpec("secp256r1"))
+    val kp = kpg.generateKeyPair()
+    val newPrivB64 = Base64.encodeToString(kp.private.encoded, Base64.NO_WRAP)
+    val newPubB64 = Base64.encodeToString(kp.public.encoded, Base64.NO_WRAP)
+    prefs.edit()
+        .putString(KEY_SELF_EC_PRIV, newPrivB64)
+        .putString(KEY_SELF_EC_PUB, newPubB64)
+        .apply()
+    return kp.private to newPubB64
+}
+
+private fun loadPeerPubKeys(context: Context): MutableMap<String, String> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_PEER_PUBKEYS, null) ?: return mutableMapOf()
+    return try {
+        val obj = JSONObject(raw)
+        val out = mutableMapOf<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.optString(k, "")
+            if (v.isNotBlank()) out[k] = v
+        }
+        out
+    } catch (_: Exception) {
+        mutableMapOf()
+    }
+}
+
+private fun savePeerPubKeys(context: Context, map: Map<String, String>) {
+    val obj = JSONObject()
+    map.forEach { (k, v) -> obj.put(k, v) }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_PEER_PUBKEYS, obj.toString())
+        .apply()
+}
+
+private fun deriveSharedAesKey(selfPrivate: PrivateKey, peerPubB64: String): SecretKeySpec? {
+    return try {
+        val kf = KeyFactory.getInstance("EC")
+        val peerPub: PublicKey = kf.generatePublic(X509EncodedKeySpec(Base64.decode(peerPubB64, Base64.NO_WRAP)))
+        val ka = KeyAgreement.getInstance("ECDH")
+        ka.init(selfPrivate)
+        ka.doPhase(peerPub, true)
+        val secret = ka.generateSecret()
+        val digest = MessageDigest.getInstance("SHA-256").digest(secret)
+        SecretKeySpec(digest, "AES")
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainText: String): JSONObject? {
+    val key = deriveSharedAesKey(selfPrivate, peerPubB64) ?: return null
+    return try {
+        val iv = ByteArray(12)
+        SecureRandom().nextBytes(iv)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        val ct = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        JSONObject().apply {
+            put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+            put("ct", Base64.encodeToString(ct, Base64.NO_WRAP))
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun decryptFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): String? {
+    val key = deriveSharedAesKey(selfPrivate, peerPubB64) ?: return null
+    return try {
+        val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+        val ct = Base64.decode(ctB64, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        String(cipher.doFinal(ct), Charsets.UTF_8)
+    } catch (_: Exception) {
+        null
+    }
 }
 
 private fun normalizeId(raw: String): String = raw.trim().uppercase(Locale.ROOT)
@@ -307,6 +424,7 @@ private fun saveState(
             JSONObject().apply {
                 put("fromId", p.fromId)
                 put("fromName", p.fromName)
+                put("fromPubKey", p.fromPubKey)
                 put("time", p.time)
             }
         )
@@ -370,6 +488,7 @@ private fun loadState(context: Context): LoadedState? {
                     PendingRequest(
                         fromId = p.getString("fromId"),
                         fromName = p.optString("fromName", p.getString("fromId")),
+                        fromPubKey = p.optString("fromPubKey", ""),
                         time = p.optString("time", "")
                     )
                 )
@@ -417,6 +536,10 @@ class MainActivity : ComponentActivity() {
 private fun KageRelayApp() {
     val context = LocalContext.current
     var myInviteCode by remember { mutableStateOf(getOrCreateSelfId(context)) }
+    val keyPair = remember { getOrCreateSelfKeyPair(context) }
+    val myPrivateKey = keyPair.first
+    val myPublicKeyB64 = keyPair.second
+    val peerPubKeys = remember { loadPeerPubKeys(context) }
     val authTokens = remember { loadAuthTokens(context) }
 
     val loaded = remember { loadState(context) }
@@ -426,14 +549,12 @@ private fun KageRelayApp() {
     var showAddSheet by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
     var messagesVersion by remember { mutableIntStateOf(0) }
+    var deleteTargetFriend by remember { mutableStateOf<FriendItem?>(null) }
 
     val friends = remember {
         mutableStateListOf<FriendItem>().apply {
-            if (loaded != null && loaded.friends.isNotEmpty()) {
+            if (loaded != null) {
                 addAll(loaded.friends)
-            } else {
-                add(FriendItem("KR-1001", "Aoi", "了解、後でまた送るね", "14:20", 1))
-                add(FriendItem("KR-2044", "Ren", "疎通テストOK", "昨日", 0))
             }
         }
     }
@@ -453,27 +574,10 @@ private fun KageRelayApp() {
                     put(k, v.toMutableList())
                 }
             }
-            if (!containsKey("KR-1001")) {
-                put(
-                    "KR-1001",
-                    mutableListOf(
-                        ChatMessage("テスト送信できた？", true, "14:18"),
-                        ChatMessage("了解、後でまた送るね", false, "14:20")
-                    )
-                )
-            }
-            if (!containsKey("KR-2044")) {
-                put(
-                    "KR-2044",
-                    mutableListOf(
-                        ChatMessage("疎通テストOK", false, "昨日")
-                    )
-                )
-            }
         }
     }
 
-    // 3秒ごとに自分の受信箱（myInviteCode）をポーリングして申請・承認・メッセージを取り込む
+    // 3秒ごとに自分の受信箱（myInviteCode）をポーリングして申請・承認・E2EEメッセージを取り込む
     LaunchedEffect(myInviteCode) {
         while (true) {
             pollRelayPackets(myInviteCode) { rawBodies ->
@@ -492,23 +596,29 @@ private fun KageRelayApp() {
                     when (type) {
                         "friend_request" -> {
                             val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                            val fromPub = json.optString("pubKey", "")
                             if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
-                                pendingRequests.add(0, PendingRequest(fromId, fromName, nowTimeString()))
+                                pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
                                 changed = true
                             }
                         }
                         "friend_accept" -> {
                             val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                            val fromPub = json.optString("pubKey", "")
+                            if (fromPub.isNotBlank()) {
+                                peerPubKeys[fromId] = fromPub
+                                savePeerPubKeys(context, peerPubKeys)
+                            }
                             val idx = friends.indexOfFirst { it.id == fromId }
                             if (idx >= 0) {
                                 friends[idx] = friends[idx].copy(
-                                    lastMessage = "相互追加が完了しました",
+                                    lastMessage = "E2EE鍵交換完了・相互追加済み",
                                     lastTime = nowTimeString()
                                 )
                             } else {
                                 friends.add(
                                     0,
-                                    FriendItem(fromId, fromName, "相互追加が完了しました", nowTimeString(), 0)
+                                    FriendItem(fromId, fromName, "E2EE鍵交換完了・相互追加済み", nowTimeString(), 0)
                                 )
                             }
                             if (!authTokens.containsKey(fromId)) {
@@ -517,29 +627,34 @@ private fun KageRelayApp() {
                             }
                             changed = true
                         }
-                        "msg" -> {
-                            val text = json.optString("text", "")
-                            if (text.isNotBlank()) {
-                                val timeStr = nowTimeString()
-                                val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
-                                thread.add(ChatMessage(text, false, timeStr))
-                                messagesVersion += 1
-                                val idx = friends.indexOfFirst { it.id == fromId }
-                                if (idx >= 0) {
-                                    val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
-                                    friends[idx] = friends[idx].copy(
-                                        lastMessage = text,
-                                        lastTime = timeStr,
-                                        unread = unread
-                                    )
-                                } else {
-                                    friends.add(
-                                        0,
-                                        FriendItem(fromId, "Friend-${fromId.takeLast(4)}", text, timeStr, 1)
-                                    )
-                                }
-                                changed = true
+                        "msg_e2ee" -> {
+                            val peerPub = peerPubKeys[fromId]
+                            val iv = json.optString("iv", "")
+                            val ct = json.optString("ct", "")
+                            val text = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
+                                decryptFromPeer(myPrivateKey, peerPub, iv, ct) ?: "[復号失敗：鍵不一致]"
+                            } else {
+                                "[復号不可：公開鍵未交換]"
                             }
+                            val timeStr = nowTimeString()
+                            val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
+                            thread.add(ChatMessage(text, false, timeStr))
+                            messagesVersion += 1
+                            val idx = friends.indexOfFirst { it.id == fromId }
+                            if (idx >= 0) {
+                                val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
+                                friends[idx] = friends[idx].copy(
+                                    lastMessage = text,
+                                    lastTime = timeStr,
+                                    unread = unread
+                                )
+                            } else {
+                                friends.add(
+                                    0,
+                                    FriendItem(fromId, "Friend-${fromId.takeLast(4)}", text, timeStr, 1)
+                                )
+                            }
+                            changed = true
                         }
                     }
                 }
@@ -568,9 +683,24 @@ private fun KageRelayApp() {
                 activeChatFriendId = null
                 currentTab = MainTab.TALKS
             },
+            onRequestDeleteFriend = { deleteTargetFriend = activeFriend },
             onSend = { text ->
                 val trimmed = text.trim()
                 if (trimmed.isNotEmpty()) {
+                    val peerPub = peerPubKeys[activeFriend.id]
+                    val enc = if (!peerPub.isNullOrBlank()) {
+                        encryptForPeer(myPrivateKey, peerPub, trimmed)
+                    } else {
+                        null
+                    }
+                    if (enc == null) {
+                        val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
+                        thread.add(ChatMessage("公開鍵未交換のため送信できません（再申請してください）", true, nowTimeString()))
+                        messagesVersion += 1
+                        saveState(context, friends, messagesByFriend, pendingRequests)
+                        return@ChatRoomScreen
+                    }
+
                     val timeStr = nowTimeString()
                     val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
                     thread.add(ChatMessage(trimmed, true, timeStr))
@@ -586,9 +716,10 @@ private fun KageRelayApp() {
                     saveState(context, friends, messagesByFriend, pendingRequests)
 
                     val packet = JSONObject().apply {
-                        put("type", "msg")
+                        put("type", "msg_e2ee")
                         put("fromId", myInviteCode)
-                        put("text", trimmed)
+                        put("iv", enc.optString("iv", ""))
+                        put("ct", enc.optString("ct", ""))
                     }
                     sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
                 }
@@ -704,10 +835,14 @@ private fun KageRelayApp() {
                         pendingRequests = pendingRequests,
                         onApprove = { req ->
                             pendingRequests.removeAll { it.fromId == req.fromId }
+                            if (req.fromPubKey.isNotBlank()) {
+                                peerPubKeys[req.fromId] = req.fromPubKey
+                                savePeerPubKeys(context, peerPubKeys)
+                            }
                             if (friends.none { it.id == req.fromId }) {
                                 friends.add(
                                     0,
-                                    FriendItem(req.fromId, req.fromName, "承認して相互追加しました", nowTimeString(), 0)
+                                    FriendItem(req.fromId, req.fromName, "E2EE鍵交換完了・相互追加済み", nowTimeString(), 0)
                                 )
                             }
                             if (!authTokens.containsKey(req.fromId)) {
@@ -719,6 +854,7 @@ private fun KageRelayApp() {
                                 put("type", "friend_accept")
                                 put("fromId", myInviteCode)
                                 put("fromName", "Friend-${myInviteCode.takeLast(4)}")
+                                put("pubKey", myPublicKeyB64)
                             }
                             sendRelayPacket(req.fromId, acceptPacket) { /* 承認返信完了 */ }
                         },
@@ -761,6 +897,45 @@ private fun KageRelayApp() {
                 }
             }
         }
+    }
+
+    if (deleteTargetFriend != null) {
+        val target = deleteTargetFriend!!
+        AlertDialog(
+            onDismissRequest = { deleteTargetFriend = null },
+            containerColor = SurfaceDark,
+            title = { Text("友達を削除", color = TextPrimary) },
+            text = {
+                Text(
+                    "${target.name}（${target.id}）をこの端末から削除しますか？履歴と共有鍵も消去されます。",
+                    color = TextMuted
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    friends.removeAll { it.id == target.id }
+                    messagesByFriend.remove(target.id)
+                    peerPubKeys.remove(target.id)
+                    savePeerPubKeys(context, peerPubKeys)
+                    authTokens.remove(target.id)
+                    saveAuthTokens(context, authTokens)
+                    saveState(context, friends, messagesByFriend, pendingRequests)
+                    messagesVersion += 1
+                    if (activeChatFriendId == target.id) {
+                        activeChatFriendId = null
+                        currentTab = MainTab.TALKS
+                    }
+                    deleteTargetFriend = null
+                }) {
+                    Text("削除", color = AccentTeal)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTargetFriend = null }) {
+                    Text("キャンセル", color = TextMuted)
+                }
+            }
+        )
     }
 
     if (showAddSheet) {
@@ -900,12 +1075,9 @@ private fun KageRelayApp() {
                                     put("type", "friend_request")
                                     put("fromId", myInviteCode)
                                     put("fromName", "Friend-${myInviteCode.takeLast(4)}")
+                                    put("pubKey", myPublicKeyB64)
                                 }
-                                sendRelayPacket(code, reqPacket) { ok ->
-                                    if (!ok) {
-                                        // オフライン等の場合でも一覧には申請中として残る
-                                    }
-                                }
+                                sendRelayPacket(code, reqPacket) { /* 申請送信完了 */ }
                                 showAddSheet = false
                             }
                         }
@@ -1031,292 +1203,4 @@ private fun FriendsTab(
                     Text(friend.id, style = MaterialTheme.typography.bodySmall, color = TextMuted)
                 }
             }
-            HorizontalDivider(color = Color(0xFF1F2730), modifier = Modifier.padding(start = 68.dp))
-        }
-    }
-}
-
-@Composable
-private fun TalksTab(
-    friends: List<FriendItem>,
-    onOpenChat: (FriendItem) -> Unit
-) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 8.dp)
-    ) {
-        items(friends, key = { it.id }) { friend ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onOpenChat(friend) }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AvatarCircle(name = friend.name)
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                        Text(friend.lastTime, style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                    }
-                    Spacer(Modifier.height(2.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = friend.lastMessage,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TextMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (friend.unread > 0) {
-                            Spacer(Modifier.width(8.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(AccentTeal)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = friend.unread.toString(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = BgDark,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            HorizontalDivider(color = Color(0xFF1F2730), modifier = Modifier.padding(start = 68.dp))
-        }
-    }
-}
-
-@Composable
-private fun SettingsTab(
-    selfId: String,
-    friendCount: Int,
-    onRegenerateId: () -> Unit,
-    onCopyId: () -> Unit
-) {
-    var regeneratedNotice by remember { mutableStateOf(false) }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 12.dp)
-    ) {
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("自分の端末ID（自動生成・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                Text(selfId, style = MaterialTheme.typography.bodyMedium, color = AccentTeal)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            onRegenerateId()
-                            regeneratedNotice = true
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = BubbleMine, contentColor = TextPrimary)
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("ID生成")
-                    }
-                    Button(
-                        onClick = onCopyId,
-                        colors = ButtonDefaults.buttonColors(containerColor = BubblePeer, contentColor = TextPrimary)
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("コピー")
-                    }
-                }
-                if (regeneratedNotice) {
-                    Text(
-                        text = "新しいIDを保存しました（8a/6a で別IDにして相互登録してください）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
-                }
-            }
-            HorizontalDivider(color = Color(0xFF1F2730))
-        }
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-            ) {
-                Text("認証済み友達数: ${friendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(2.dp))
-                Text("リレー通信: $RELAY_BASE_URL", style = MaterialTheme.typography.bodySmall, color = TextMuted)
-            }
-            HorizontalDivider(color = Color(0xFF1F2730))
-        }
-    }
-}
-
-@Composable
-private fun ChatRoomScreen(
-    friend: FriendItem,
-    messages: List<ChatMessage>,
-    onBack: () -> Unit,
-    onSend: (String) -> Unit
-) {
-    var draft by remember { mutableStateOf("") }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
-        }
-    }
-
-    Scaffold(
-        containerColor = BgDark,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = {
-            Surface(
-                color = SurfaceDark,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "戻る",
-                            tint = TextPrimary
-                        )
-                    }
-                    AvatarCircle(name = friend.name)
-                    Spacer(Modifier.width(10.dp))
-                    Column {
-                        Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                        Text(friend.id, style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                    }
-                }
-            }
-        },
-        bottomBar = {
-            Surface(
-                color = SurfaceDark,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        placeholder = { Text("メッセージ（MVP1.5）", color = TextMuted) },
-                        modifier = Modifier.weight(1f),
-                        maxLines = 4,
-                        shape = RoundedCornerShape(20.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AccentTeal,
-                            unfocusedBorderColor = Color(0xFF394452),
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary
-                        )
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    IconButton(
-                        onClick = {
-                            if (draft.isNotBlank()) {
-                                onSend(draft)
-                                draft = ""
-                            }
-                        },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(AccentTeal)
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "送信",
-                            tint = BgDark
-                        )
-                    }
-                }
-            }
-        }
-    ) { innerPadding ->
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(messages) { msg ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start
-                ) {
-                    Surface(
-                        color = if (msg.isMine) BubbleMine else BubblePeer,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.padding(
-                            start = if (msg.isMine) 56.dp else 0.dp,
-                            end = if (msg.isMine) 0.dp else 56.dp
-                        )
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                            Text(msg.text, color = TextPrimary)
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = msg.time,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TextMuted,
-                                modifier = Modifier.align(Alignment.End)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AvatarCircle(name: String) {
-    val initial = name.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-    Box(
-        modifier = Modifier
-            .size(40.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF2B3642)),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(initial, color = AccentTeal, fontWeight = FontWeight.Bold)
-    }
-}
+            HorizontalDivider(color = Color(0xFF1F2730), modifier = Modifier.padding(start = 6
