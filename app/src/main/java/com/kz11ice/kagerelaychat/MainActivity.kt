@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,7 +54,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -226,6 +229,7 @@ private fun KageRelayApp() {
     var activeChatFriendId by remember { mutableStateOf<String?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
+    var messagesVersion by remember { mutableIntStateOf(0) }
 
     val friends = remember {
         mutableStateListOf<FriendItem>().apply {
@@ -272,10 +276,12 @@ private fun KageRelayApp() {
             activeChatFriendId = null
             currentTab = MainTab.TALKS
         }
-        val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableStateListOf() }
+        val threadSnapshot = remember(activeFriend.id, messagesVersion) {
+            messagesByFriend[activeFriend.id].orEmpty().toList()
+        }
         ChatRoomScreen(
             friend = activeFriend,
-            messages = thread,
+            messages = threadSnapshot,
             onBack = {
                 activeChatFriendId = null
                 currentTab = MainTab.TALKS
@@ -284,7 +290,9 @@ private fun KageRelayApp() {
                 val trimmed = text.trim()
                 if (trimmed.isNotEmpty()) {
                     val timeStr = nowTimeString()
+                    val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
                     thread.add(ChatMessage(trimmed, true, timeStr))
+                    messagesVersion += 1
                     val idx = friends.indexOfFirst { it.id == activeFriend.id }
                     if (idx >= 0) {
                         friends[idx] = friends[idx].copy(
@@ -699,6 +707,13 @@ private fun ChatRoomScreen(
     onSend: (String) -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
 
     Scaffold(
         containerColor = BgDark,
@@ -785,6 +800,7 @@ private fun ChatRoomScreen(
         }
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
