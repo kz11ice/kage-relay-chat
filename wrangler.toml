@@ -1,0 +1,7 @@
+name = "kage-relay-chat"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[[kv_namespaces]]
+binding = "RELAY_KV"
+id = "8d71257e06454a89b16acef5469c748d"
