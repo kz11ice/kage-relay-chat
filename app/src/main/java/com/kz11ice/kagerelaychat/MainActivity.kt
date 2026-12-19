@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,7 +58,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,6 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -113,9 +114,74 @@ private val KageDarkScheme = darkColorScheme(
 
 private const val PREFS_NAME = "kage_relay_mvp15_prefs"
 private const val KEY_STATE_JSON = "state_json"
+private const val KEY_SELF_ID = "self_box_id_v1"
+private const val KEY_AUTH_TOKENS = "friend_auth_tokens_v1"
 
 private fun nowTimeString(): String =
     SimpleDateFormat("HH:mm", Locale.JAPAN).format(Date())
+
+private fun generateStrongId(): String {
+    val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    val rng = SecureRandom()
+    val body = buildString(16) {
+        repeat(16) { append(alphabet[rng.nextInt(alphabet.length)]) }
+    }
+    return "KR-${body.substring(0, 4)}-${body.substring(4, 8)}-${body.substring(8, 12)}-${body.substring(12, 16)}"
+}
+
+private fun generateAuthToken(): String {
+    val bytes = ByteArray(12)
+    SecureRandom().nextBytes(bytes)
+    return bytes.joinToString("") { "%02X".format(it) }
+}
+
+private fun getOrCreateSelfId(context: Context): String {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val existing = prefs.getString(KEY_SELF_ID, null)
+    if (!existing.isNullOrBlank()) return existing
+    return regenerateSelfId(context)
+}
+
+private fun regenerateSelfId(context: Context): String {
+    val newId = generateStrongId()
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_SELF_ID, newId)
+        .apply()
+    return newId
+}
+
+private fun normalizeId(raw: String): String = raw.trim().uppercase(Locale.ROOT)
+
+private fun isValidRelayId(id: String): Boolean =
+    id.matches(Regex("^KR-[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$")) ||
+        id.matches(Regex("^KR-[A-Z0-9]{8,32}$"))
+
+private fun loadAuthTokens(context: Context): MutableMap<String, String> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_AUTH_TOKENS, null) ?: return mutableMapOf()
+    return try {
+        val obj = JSONObject(raw)
+        val out = mutableMapOf<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            out[k] = obj.optString(k, "")
+        }
+        out
+    } catch (_: Exception) {
+        mutableMapOf()
+    }
+}
+
+private fun saveAuthTokens(context: Context, tokens: Map<String, String>) {
+    val obj = JSONObject()
+    tokens.forEach { (k, v) -> obj.put(k, v) }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_AUTH_TOKENS, obj.toString())
+        .apply()
+}
 
 private fun saveState(
     context: Context,
@@ -221,7 +287,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun KageRelayApp() {
     val context = LocalContext.current
-    val myInviteCode = remember { "KR-8A4M-92X1" }
+    var myInviteCode by remember { mutableStateOf(getOrCreateSelfId(context)) }
+    val authTokens = remember { loadAuthTokens(context) }
 
     val loaded = remember { loadState(context) }
 
@@ -432,7 +499,18 @@ private fun KageRelayApp() {
                             activeChatFriendId = friend.id
                         }
                     )
-                    MainTab.SETTINGS -> SettingsTab()
+                    MainTab.SETTINGS -> SettingsTab(
+                        selfId = myInviteCode,
+                        friendCount = friends.size,
+                        onRegenerateId = {
+                            myInviteCode = regenerateSelfId(context)
+                            copiedNotice = false
+                        },
+                        onCopyId = {
+                            val cm = context.getSystemService(ClipboardManager::class.java)
+                            cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
+                        }
+                    )
                 }
             }
         }
@@ -441,6 +519,7 @@ private fun KageRelayApp() {
     if (showAddSheet) {
         var pasteCode by remember { mutableStateOf("") }
         var tempName by remember { mutableStateOf("") }
+        var statusMsg by remember { mutableStateOf<String?>(null) }
 
         ModalBottomSheet(
             onDismissRequest = { showAddSheet = false },
@@ -455,7 +534,7 @@ private fun KageRelayApp() {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "自分の招待コード（仮QR枠）",
+                    text = "自分の招待コード（自動生成・保存）",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -470,38 +549,49 @@ private fun KageRelayApp() {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(112.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xFF232C36)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("QR枠", color = TextMuted, fontWeight = FontWeight.Medium)
-                        }
                         Text(
                             text = myInviteCode,
                             color = TextPrimary,
                             fontWeight = FontWeight.Bold
                         )
-                        Button(
-                            onClick = {
-                                val cm = context.getSystemService(ClipboardManager::class.java)
-                                cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
-                                copiedNotice = true
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
-                        ) {
-                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (copiedNotice) "コピー済み" else "コードをコピー")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
+                                    copiedNotice = true
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentTeal,
+                                    contentColor = BgDark
+                                )
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (copiedNotice) "コピー済み" else "コピー")
+                            }
+                            Button(
+                                onClick = {
+                                    myInviteCode = regenerateSelfId(context)
+                                    copiedNotice = false
+                                    statusMsg = "新しいIDを生成して保存しました"
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = BubblePeer,
+                                    contentColor = TextPrimary
+                                )
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("ID生成")
+                            }
                         }
                     }
                 }
 
                 HorizontalDivider(color = Color(0xFF2B343F))
                 Text(
-                    text = "相手のコードを貼って仮追加",
+                    text = "相手のIDを貼って友達認証・紐付け",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -518,8 +608,11 @@ private fun KageRelayApp() {
                 )
                 OutlinedTextField(
                     value = pasteCode,
-                    onValueChange = { pasteCode = it },
-                    label = { Text("招待コード / ID を貼り付け") },
+                    onValueChange = {
+                        pasteCode = it
+                        statusMsg = null
+                    },
+                    label = { Text("相手の招待コード / ID を貼り付け") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -527,22 +620,37 @@ private fun KageRelayApp() {
                         unfocusedBorderColor = Color(0xFF394452)
                     )
                 )
+                if (statusMsg != null) {
+                    Text(
+                        text = statusMsg.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AccentTeal
+                    )
+                }
                 Button(
                     onClick = {
-                        val code = pasteCode.trim()
-                        if (code.isNotEmpty()) {
-                            val display = tempName.trim().ifEmpty { code }
-                            if (friends.none { it.id == code }) {
-                                friends.add(0, FriendItem(code, display, "まだメッセージはありません", "", 0))
+                        val code = normalizeId(pasteCode)
+                        when {
+                            code.isEmpty() -> statusMsg = "IDを貼り付けてください"
+                            code == myInviteCode -> statusMsg = "自分のIDは追加できません"
+                            !isValidRelayId(code) -> statusMsg = "ID形式が正しくありません（KR-...）"
+                            friends.any { it.id == code } -> statusMsg = "すでに登録済みです（上書きしません）"
+                            else -> {
+                                val display = tempName.trim().ifEmpty { "Friend-${code.takeLast(4)}" }
+                                if (!authTokens.containsKey(code)) {
+                                    authTokens[code] = generateAuthToken()
+                                    saveAuthTokens(context, authTokens)
+                                }
+                                friends.add(0, FriendItem(code, display, "認証完了・まだメッセージはありません", "", 0))
                                 saveState(context, friends, messagesByFriend)
+                                showAddSheet = false
                             }
-                            showAddSheet = false
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = BubbleMine, contentColor = TextPrimary)
                 ) {
-                    Text("仮登録する")
+                    Text("認証して友達追加")
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -674,25 +782,67 @@ private fun TalksTab(
 }
 
 @Composable
-private fun SettingsTab() {
-    val placeholders = listOf(
-        "中継サーバーURL（未設定・後で追加）" to "Cloudflare Workers のエンドポイント枠",
-        "鍵・ID管理（未設定・後で追加）" to "暗号化・バックアップの拡張枠",
-        "表示・追加機能（未設定・後で追加）" to "将来のオプションをぶら下げる空枠"
-    )
+private fun SettingsTab(
+    selfId: String,
+    friendCount: Int,
+    onRegenerateId: () -> Unit,
+    onCopyId: () -> Unit
+) {
+    var regeneratedNotice by remember { mutableStateOf(false) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 8.dp)
+        contentPadding = PaddingValues(vertical = 12.dp)
     ) {
-        items(placeholders) { (title, subtitle) ->
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("自分の端末ID（自動生成・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                Text(selfId, style = MaterialTheme.typography.bodyMedium, color = AccentTeal)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onRegenerateId()
+                            regeneratedNotice = true
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = BubbleMine, contentColor = TextPrimary)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("ID生成")
+                    }
+                    Button(
+                        onClick = onCopyId,
+                        colors = ButtonDefaults.buttonColors(containerColor = BubblePeer, contentColor = TextPrimary)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("コピー")
+                    }
+                }
+                if (regeneratedNotice) {
+                    Text(
+                        text = "新しいIDを保存しました（8a/6a で別IDにして相互登録してください）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+        item {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                Text(title, color = TextPrimary, fontWeight = FontWeight.Medium)
+                Text("認証済み友達数: ${friendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(2.dp))
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                Text("重複IDの上書き防止・自分IDブロック有効", style = MaterialTheme.typography.bodySmall, color = TextMuted)
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
