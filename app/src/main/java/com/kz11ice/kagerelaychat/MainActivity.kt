@@ -29,10 +29,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,6 +63,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubble
@@ -89,6 +97,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -100,6 +109,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -1000,6 +1010,7 @@ private fun PrimaApp(
     val loaded = remember { loadState(context) }
 
     var currentTab by remember { mutableStateOf(MainTab.TALKS) }
+    var inSettingsSubScreen by remember { mutableStateOf(false) }
     var activeChatFriendId by remember { mutableStateOf<String?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
     var showQrDialog by remember { mutableStateOf(false) }
@@ -1082,10 +1093,12 @@ private fun PrimaApp(
             if (parsed.id == myInviteCode) {
                 snackbarHostState.showSnackbar("自分のQRコードは追加できません")
             } else {
+                inSettingsSubScreen = false
                 currentTab = MainTab.FRIENDS
                 scannedCandidate = parsed
             }
         } else {
+            inSettingsSubScreen = false
             currentTab = MainTab.FRIENDS
             showAddSheet = true
             snackbarHostState.showSnackbar("共有内容を確認してください")
@@ -1278,6 +1291,12 @@ private fun PrimaApp(
             }
         )
     } else {
+        if (currentTab == MainTab.SETTINGS && inSettingsSubScreen) {
+            BackHandler { inSettingsSubScreen = false }
+        }
+
+        val isSubSettings = currentTab == MainTab.SETTINGS && inSettingsSubScreen
+
         Scaffold(
             containerColor = BgDark,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -1292,7 +1311,7 @@ private fun PrimaApp(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = currentTab.label,
+                            text = if (isSubSettings) "メッセージ・通知設定" else currentTab.label,
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = TextPrimary
@@ -1309,10 +1328,58 @@ private fun PrimaApp(
                 Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
                     Column {
                         HorizontalDivider(color = Color(0xFF2B343F), thickness = 1.dp)
-                        Row(modifier = Modifier.fillMaxWidth().height(60.dp), verticalAlignment = Alignment.CenterVertically) {
-                            TabItem(Modifier.weight(1f), "友達", currentTab == MainTab.FRIENDS, { Icon(Icons.Default.People, null, tint = it) }) { currentTab = MainTab.FRIENDS }
-                            TabItem(Modifier.weight(1f), "トークルーム", currentTab == MainTab.TALKS, { Icon(Icons.Default.ChatBubble, null, tint = it) }) { currentTab = MainTab.TALKS }
-                            TabItem(Modifier.weight(1f), "設定", currentTab == MainTab.SETTINGS, { Icon(Icons.Default.Settings, null, tint = it) }) { currentTab = MainTab.SETTINGS }
+                        AnimatedContent(
+                            targetState = isSubSettings,
+                            transitionSpec = {
+                                if (targetState) {
+                                    slideInHorizontally(tween(220)) { it } togetherWith slideOutHorizontally(tween(220)) { -it }
+                                } else {
+                                    slideInHorizontally(tween(220)) { -it } togetherWith slideOutHorizontally(tween(220)) { it }
+                                }
+                            },
+                            label = "bottomBarTransition"
+                        ) { subMode ->
+                            if (subMode) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(60.dp)
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(onClick = { inSettingsSubScreen = false }) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                            contentDescription = "設定へ戻る",
+                                            tint = AccentTeal,
+                                            modifier = Modifier.size(30.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.weight(1f))
+                                    Text(
+                                        text = "右スワイプで戻る",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextMuted
+                                    )
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().height(60.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TabItem(Modifier.weight(1f), "友達", currentTab == MainTab.FRIENDS, { Icon(Icons.Default.People, null, tint = it) }) {
+                                        inSettingsSubScreen = false
+                                        currentTab = MainTab.FRIENDS
+                                    }
+                                    TabItem(Modifier.weight(1f), "トークルーム", currentTab == MainTab.TALKS, { Icon(Icons.Default.ChatBubble, null, tint = it) }) {
+                                        inSettingsSubScreen = false
+                                        currentTab = MainTab.TALKS
+                                    }
+                                    TabItem(Modifier.weight(1f), "設定", currentTab == MainTab.SETTINGS, { Icon(Icons.Default.Settings, null, tint = it) }) {
+                                        currentTab = MainTab.SETTINGS
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1365,45 +1432,86 @@ private fun PrimaApp(
                         onOpenChat = openChat
                     )
                     MainTab.TALKS -> TalksTab(friends = friends, onOpenChat = openChat)
-                    MainTab.SETTINGS -> SettingsTab(
-                        selfId = myInviteCode,
-                        verifiedFriendCount = friends.count { it.verifiedQr },
-                        savePhotosEnabled = savePhotosEnabled,
-                        notifPreviewEnabled = notifPreviewEnabled,
-                        disappearingEnabled = disappearingEnabled,
-                        disappearingTtlHours = disappearingTtlHours,
-                        onToggleSavePhotos = { enabled ->
-                            savePhotosEnabled = enabled
-                            prefs.edit().putBoolean(KEY_SAVE_PHOTOS, enabled).apply()
-                        },
-                        onToggleNotifPreview = { enabled ->
-                            notifPreviewEnabled = enabled
-                            prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
-                        },
-                        onToggleDisappearing = { enabled ->
-                            disappearingEnabled = enabled
-                            val nextHours = if (enabled && disappearingTtlHours == 0) DEFAULT_TTL_HOURS else disappearingTtlHours
-                            disappearingTtlHours = nextHours
-                            prefs.edit()
-                                .putBoolean(KEY_DISAPPEARING_ENABLED, enabled)
-                                .putInt(KEY_DISAPPEARING_TTL_HOURS, nextHours)
-                                .apply()
-                        },
-                        onSelectDisappearingTtl = { hours ->
-                            disappearingTtlHours = hours
-                            val enabled = hours > 0
-                            disappearingEnabled = enabled
-                            prefs.edit()
-                                .putInt(KEY_DISAPPEARING_TTL_HOURS, hours)
-                                .putBoolean(KEY_DISAPPEARING_ENABLED, enabled)
-                                .apply()
-                        },
-                        onCopyId = {
-                            context.getSystemService(ClipboardManager::class.java)
-                                ?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
-                        },
-                        onShowQr = { showQrDialog = true }
-                    )
+                    MainTab.SETTINGS -> {
+                        var dragDeltaX by remember { mutableFloatStateOf(0f) }
+                        AnimatedContent(
+                            targetState = inSettingsSubScreen,
+                            transitionSpec = {
+                                if (targetState) {
+                                    slideInHorizontally(tween(220)) { it } togetherWith slideOutHorizontally(tween(220)) { -it }
+                                } else {
+                                    slideInHorizontally(tween(220)) { -it } togetherWith slideOutHorizontally(tween(220)) { it }
+                                }
+                            },
+                            label = "settingsScreenTransition"
+                        ) { subScreen ->
+                            if (subScreen) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(Unit) {
+                                            detectHorizontalDragGestures(
+                                                onDragStart = { dragDeltaX = 0f },
+                                                onDragCancel = { dragDeltaX = 0f },
+                                                onDragEnd = {
+                                                    if (dragDeltaX > 110f) {
+                                                        inSettingsSubScreen = false
+                                                    }
+                                                    dragDeltaX = 0f
+                                                },
+                                                onHorizontalDrag = { _, dragAmount ->
+                                                    if (dragAmount > 0f) dragDeltaX += dragAmount
+                                                }
+                                            )
+                                        }
+                                ) {
+                                    MessageNotifSettingsScreen(
+                                        savePhotosEnabled = savePhotosEnabled,
+                                        notifPreviewEnabled = notifPreviewEnabled,
+                                        disappearingEnabled = disappearingEnabled,
+                                        disappearingTtlHours = disappearingTtlHours,
+                                        onToggleSavePhotos = { enabled ->
+                                            savePhotosEnabled = enabled
+                                            prefs.edit().putBoolean(KEY_SAVE_PHOTOS, enabled).apply()
+                                        },
+                                        onToggleNotifPreview = { enabled ->
+                                            notifPreviewEnabled = enabled
+                                            prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
+                                        },
+                                        onToggleDisappearing = { enabled ->
+                                            disappearingEnabled = enabled
+                                            val nextHours = if (enabled && disappearingTtlHours == 0) DEFAULT_TTL_HOURS else disappearingTtlHours
+                                            disappearingTtlHours = nextHours
+                                            prefs.edit()
+                                                .putBoolean(KEY_DISAPPEARING_ENABLED, enabled)
+                                                .putInt(KEY_DISAPPEARING_TTL_HOURS, nextHours)
+                                                .apply()
+                                        },
+                                        onSelectDisappearingTtl = { hours ->
+                                            disappearingTtlHours = hours
+                                            val enabled = hours > 0
+                                            disappearingEnabled = enabled
+                                            prefs.edit()
+                                                .putInt(KEY_DISAPPEARING_TTL_HOURS, hours)
+                                                .putBoolean(KEY_DISAPPEARING_ENABLED, enabled)
+                                                .apply()
+                                        }
+                                    )
+                                }
+                            } else {
+                                SettingsRootTab(
+                                    selfId = myInviteCode,
+                                    verifiedFriendCount = friends.count { it.verifiedQr },
+                                    onOpenMessageNotifSettings = { inSettingsSubScreen = true },
+                                    onCopyId = {
+                                        context.getSystemService(ClipboardManager::class.java)
+                                            ?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
+                                    },
+                                    onShowQr = { showQrDialog = true }
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1721,24 +1829,27 @@ private fun TalksTab(friends: List<FriendItem>, onOpenChat: (FriendItem) -> Unit
 }
 
 @Composable
-private fun SettingsTab(
+private fun SettingsRootTab(
     selfId: String,
     verifiedFriendCount: Int,
-    savePhotosEnabled: Boolean,
-    notifPreviewEnabled: Boolean,
-    disappearingEnabled: Boolean,
-    disappearingTtlHours: Int,
-    onToggleSavePhotos: (Boolean) -> Unit,
-    onToggleNotifPreview: (Boolean) -> Unit,
-    onToggleDisappearing: (Boolean) -> Unit,
-    onSelectDisappearingTtl: (Int) -> Unit,
+    onOpenMessageNotifSettings: () -> Unit,
     onCopyId: () -> Unit,
     onShowQr: () -> Unit
 ) {
     var copiedNotice by remember { mutableStateOf(false) }
-    var showTtlDialog by remember { mutableStateOf(false) }
 
     LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp)) {
+        item {
+            Text(
+                text = "E2EE (secp256r1 / AES-GCM) ・ 既読なし ・ リレー非保存",
+                style = MaterialTheme.typography.labelSmall,
+                color = AccentTeal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
         item {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("自分の端末ID（初回固定・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
@@ -1761,6 +1872,59 @@ private fun SettingsTab(
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
+        item {
+            Surface(
+                color = SurfaceDark,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .clickable(onClick = onOpenMessageNotifSettings)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("メッセージ・通知設定", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(2.dp))
+                        Text("消えるメッセージ・写真保存・通知プレビュー", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = TextMuted
+                    )
+                }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+        item {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+                Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(2.dp))
+                Text("リレー通信: $RELAY_BASE_URL（E2EE・写真・通知対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+    }
+}
+
+@Composable
+private fun MessageNotifSettingsScreen(
+    savePhotosEnabled: Boolean,
+    notifPreviewEnabled: Boolean,
+    disappearingEnabled: Boolean,
+    disappearingTtlHours: Int,
+    onToggleSavePhotos: (Boolean) -> Unit,
+    onToggleNotifPreview: (Boolean) -> Unit,
+    onToggleDisappearing: (Boolean) -> Unit,
+    onSelectDisappearingTtl: (Int) -> Unit
+) {
+    var showTtlDialog by remember { mutableStateOf(false) }
+
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp)) {
         item {
             Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(modifier = Modifier.weight(1f)) {
@@ -1800,14 +1964,6 @@ private fun SettingsTab(
                     Text(if (notifPreviewEnabled) "ON（送信者名と本文を表示）" else "OFF（内容を隠す）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                 }
                 Switch(checked = notifPreviewEnabled, onCheckedChange = onToggleNotifPreview)
-            }
-            HorizontalDivider(color = Color(0xFF1F2730))
-        }
-        item {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
-                Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(2.dp))
-                Text("リレー通信: $RELAY_BASE_URL（E2EE・写真・通知対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
