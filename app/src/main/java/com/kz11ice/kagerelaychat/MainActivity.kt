@@ -246,6 +246,11 @@ private fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap? {
     }
 }
 
+private fun cancelLocalNotification(context: Context, notifyId: Int) {
+    (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+        .cancel(notifyId)
+}
+
 private fun ensureNotificationChannel(context: Context) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -262,6 +267,7 @@ private fun ensureNotificationChannel(context: Context) {
         ).apply {
             description = "PRIMAの新着メッセージと申請"
             enableVibration(true)
+            setShowBadge(true)
             setSound(soundUri, attrs)
         }
         nm.createNotificationChannel(channel)
@@ -1048,6 +1054,7 @@ private fun PrimaApp(
         ) { innerPadding ->
             Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                 val openChat: (FriendItem) -> Unit = { friend ->
+                    cancelLocalNotification(context, friend.id.hashCode())
                     val idx = friends.indexOfFirst { it.id == friend.id }
                     if (idx >= 0) {
                         friends[idx] = friends[idx].copy(unread = 0)
@@ -1060,6 +1067,7 @@ private fun PrimaApp(
                         friends = friends,
                         pendingRequests = pendingRequests,
                         onApprove = { req ->
+                            cancelLocalNotification(context, req.fromId.hashCode())
                             val existingPub = peerPubKeys[req.fromId]
                             pendingRequests.removeAll { it.fromId == req.fromId }
                             if (!existingPub.isNullOrBlank() && req.fromPubKey.isNotBlank() && existingPub != req.fromPubKey) {
@@ -1084,6 +1092,7 @@ private fun PrimaApp(
                             )
                         },
                         onReject = { req ->
+                            cancelLocalNotification(context, req.fromId.hashCode())
                             pendingRequests.removeAll { it.fromId == req.fromId }
                             saveState(context, friends, messagesByFriend, pendingRequests)
                         },
