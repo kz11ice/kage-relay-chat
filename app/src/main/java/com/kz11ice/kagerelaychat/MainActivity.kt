@@ -619,4 +619,1647 @@ private fun loadAuthTokens(context: Context): MutableMap<String, String> {
             out[k] = obj.optString(k, "")
         }
         out
-    } catch
+    } catch (_: Exception) {
+        mutableMapOf()
+    }
+}
+
+private fun saveAuthTokens(context: Context, tokens: Map<String, String>) {
+    val obj = JSONObject()
+    tokens.forEach { (k, v) -> obj.put(k, v) }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_AUTH_TOKENS, obj.toString())
+        .apply()
+}
+
+private fun sendRelayPacket(
+    toId: String,
+    bodyJson: JSONObject,
+    onResult: (Boolean) -> Unit
+) {
+    networkExecutor.execute {
+        var ok = false
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL("$RELAY_BASE_URL/send")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            val payload = JSONObject().apply {
+                put("to", toId)
+                put("body", bodyJson.toString())
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payload.toString())
+                writer.flush()
+            }
+            ok = conn.responseCode in 200..299
+        } catch (_: Exception) {
+            ok = false
+        } finally {
+            conn?.disconnect()
+        }
+        mainHandler.post { onResult(ok) }
+    }
+}
+
+private fun pollRelayPackets(
+    boxId: String,
+    onMessages: (List<String>) -> Unit
+) {
+    networkExecutor.execute {
+        val bodies = mutableListOf<String>()
+        var conn: HttpURLConnection? = null
+        try {
+            val encoded = URLEncoder.encode(boxId, "UTF-8")
+            val url = URL("$RELAY_BASE_URL/poll?box=$encoded")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+            }
+            if (conn.responseCode in 200..299) {
+                val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use {
+                    it.readText()
+                }
+                val root = JSONObject(text)
+                val arr = root.optJSONArray("messages")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val b = item.optString("body", "")
+                        if (b.isNotBlank()) bodies.add(b)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // 通信失敗時は次のポーリングで再試行
+        } finally {
+            conn?.disconnect()
+        }
+        if (bodies.isNotEmpty()) {
+            mainHandler.post { onMessages(bodies) }
+        }
+    }
+}
+
+private fun saveState(
+    context: Context,
+    friends: List<FriendItem>,
+    messagesByFriend: Map<String, List<ChatMessage>>,
+    pendingRequests: List<PendingRequest>
+) {
+    val root = JSONObject()
+    val friendsArr = JSONArray()
+    friends.forEach { f ->
+        friendsArr.put(
+            JSONObject().apply {
+                put("id", f.id)
+                put("name", f.name)
+                put("lastMessage", f.lastMessage)
+                put("lastTime", f.lastTime)
+                put("unread", f.unread)
+                put("verifiedQr", f.verifiedQr)
+            }
+        )
+    }
+    root.put("friends", friendsArr)
+
+    val pendingArr = JSONArray()
+    pendingRequests.forEach { p ->
+        pendingArr.put(
+            JSONObject().apply {
+                put("fromId", p.fromId)
+                put("fromName", p.fromName)
+                put("fromPubKey", p.fromPubKey)
+                put("time", p.time)
+            }
+        )
+    }
+    root.put("pendingRequests", pendingArr)
+
+    val msgsObj = JSONObject()
+    messagesByFriend.forEach { (friendId, list) ->
+        val arr = JSONArray()
+        list.forEach { m ->
+            arr.put(
+                JSONObject().apply {
+                    put("text", m.text)
+                    put("isMine", m.isMine)
+                    put("time", m.time)
+                    if (!m.imageB64.isNullOrBlank()) put("img", m.imageB64)
+                }
+            )
+        }
+        msgsObj.put(friendId, arr)
+    }
+    root.put("messages", msgsObj)
+
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_STATE_JSON, root.toString())
+        .apply()
+}
+
+private data class LoadedState(
+    val friends: List<FriendItem>,
+    val messagesByFriend: Map<String, List<ChatMessage>>,
+    val pendingRequests: List<PendingRequest>
+)
+
+private fun loadState(context: Context): LoadedState? {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_STATE_JSON, null) ?: return null
+    return try {
+        val root = JSONObject(raw)
+        val friendsArr = root.optJSONArray("friends") ?: return null
+        val friends = mutableListOf<FriendItem>()
+        for (i in 0 until friendsArr.length()) {
+            val o = friendsArr.getJSONObject(i)
+            friends.add(
+                FriendItem(
+                    id = o.getString("id"),
+                    name = o.getString("name"),
+                    lastMessage = o.optString("lastMessage", ""),
+                    lastTime = o.optString("lastTime", ""),
+                    unread = o.optInt("unread", 0),
+                    verifiedQr = o.optBoolean("verifiedQr", false)
+                )
+            )
+        }
+
+        val pendingList = mutableListOf<PendingRequest>()
+        val pendingArr = root.optJSONArray("pendingRequests")
+        if (pendingArr != null) {
+            for (i in 0 until pendingArr.length()) {
+                val p = pendingArr.getJSONObject(i)
+                pendingList.add(
+                    PendingRequest(
+                        fromId = p.getString("fromId"),
+                        fromName = p.optString("fromName", p.getString("fromId")),
+                        fromPubKey = p.optString("fromPubKey", ""),
+                        time = p.optString("time", "")
+                    )
+                )
+            }
+        }
+
+        val msgsObj = root.optJSONObject("messages") ?: JSONObject()
+        val messagesByFriend = mutableMapOf<String, List<ChatMessage>>()
+        val keys = msgsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val arr = msgsObj.optJSONArray(k) ?: continue
+            val list = mutableListOf<ChatMessage>()
+            for (i in 0 until arr.length()) {
+                val m = arr.getJSONObject(i)
+                list.add(
+                    ChatMessage(
+                        text = m.getString("text"),
+                        isMine = m.optBoolean("isMine", true),
+                        time = m.optString("time", ""),
+                        imageB64 = m.optString("img", "").ifBlank { null }
+                    )
+                )
+            }
+            messagesByFriend[k] = list
+        }
+        LoadedState(friends, messagesByFriend, pendingList)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        ensureNotificationChannel(this)
+        setContent {
+            MaterialTheme(colorScheme = PrimaDarkScheme) {
+                PrimaApp()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PrimaApp() {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    var savePhotosEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_SAVE_PHOTOS, false)) }
+    var notifPreviewEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_NOTIF_PREVIEW, true)) }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* 許可結果はOS設定で管理 */ }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    val myInviteCode = remember { getOrCreateSelfId(context) }
+    val keyPair = remember { getOrCreateSelfKeyPair(context) }
+    val myPrivateKey = keyPair.first
+    val myPublicKeyB64 = keyPair.second
+    val myQrPayload = remember(myInviteCode, myPublicKeyB64) {
+        buildPrimaQrPayload(myInviteCode, myPublicKeyB64)
+    }
+    val peerPubKeys = remember { loadPeerPubKeys(context) }
+    val authTokens = remember { loadAuthTokens(context) }
+
+    val loaded = remember { loadState(context) }
+
+    var currentTab by remember { mutableStateOf(MainTab.TALKS) }
+    var activeChatFriendId by remember { mutableStateOf<String?>(null) }
+    var showAddSheet by remember { mutableStateOf(false) }
+    var showQrDialog by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
+    var scannedCandidate by remember { mutableStateOf<ParsedPrimaQr?>(null) }
+    var copiedNotice by remember { mutableStateOf(false) }
+    var messagesVersion by remember { mutableIntStateOf(0) }
+
+    val friends = remember {
+        mutableStateListOf<FriendItem>().apply {
+            if (loaded != null && loaded.friends.isNotEmpty()) {
+                addAll(loaded.friends)
+            }
+        }
+    }
+
+    val pendingRequests = remember {
+        mutableStateListOf<PendingRequest>().apply {
+            if (loaded != null) {
+                addAll(loaded.pendingRequests)
+            }
+        }
+    }
+
+    val messagesByFriend = remember {
+        mutableMapOf<String, MutableList<ChatMessage>>().apply {
+            if (loaded != null) {
+                loaded.messagesByFriend.forEach { (k, v) ->
+                    put(k, v.toMutableList())
+                }
+            }
+        }
+    }
+
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        showAddSheet = false
+        if (granted) {
+            showQrScanner = true
+        } else {
+            showQrScanner = false
+            scope.launch {
+                snackbarHostState.showSnackbar("カメラが拒否されたため友達画面に戻りました")
+            }
+        }
+    }
+
+    fun requestQrScan() {
+        showAddSheet = false
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            showQrScanner = true
+        } else {
+            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    LaunchedEffect(myInviteCode) {
+        while (true) {
+            pollRelayPackets(myInviteCode) { rawBodies ->
+                var changed = false
+                rawBodies.forEach { raw ->
+                    val json = try {
+                        JSONObject(raw)
+                    } catch (_: Exception) {
+                        null
+                    } ?: return@forEach
+
+                    val type = json.optString("type", "")
+                    val fromId = normalizeId(json.optString("fromId", ""))
+                    if (fromId.isEmpty() || fromId == myInviteCode) return@forEach
+
+                    when (type) {
+                        "friend_request" -> {
+                            val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                            val fromPub = json.optString("pubKey", "")
+                            val existingPub = peerPubKeys[fromId]
+                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) {
+                                return@forEach
+                            }
+                            if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
+                                pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
+                                showLocalNotification(
+                                    context,
+                                    "友達申請",
+                                    "${fromName}から申請が届きました",
+                                    fromId.hashCode(),
+                                    notifPreviewEnabled
+                                )
+                                changed = true
+                            }
+                        }
+                        "friend_accept" -> {
+                            val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                            val fromPub = json.optString("pubKey", "")
+                            val existingPub = peerPubKeys[fromId]
+                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) {
+                                return@forEach
+                            }
+                            if (fromPub.isNotBlank()) {
+                                peerPubKeys[fromId] = fromPub
+                                savePeerPubKeys(context, peerPubKeys)
+                            }
+                            val idx = friends.indexOfFirst { it.id == fromId }
+                            if (idx >= 0) {
+                                friends[idx] = friends[idx].copy(
+                                    lastMessage = "E2EE鍵交換完了・相互追加済み",
+                                    lastTime = nowTimeString()
+                                )
+                            } else {
+                                friends.add(
+                                    0,
+                                    FriendItem(fromId, fromName, "E2EE鍵交換完了・相互追加済み", nowTimeString(), 0, false)
+                                )
+                            }
+                            if (!authTokens.containsKey(fromId)) {
+                                authTokens[fromId] = generateAuthToken()
+                                saveAuthTokens(context, authTokens)
+                            }
+                            changed = true
+                        }
+                        "img_e2ee" -> {
+                            val senderFriend = friends.firstOrNull { it.id == fromId }
+                            if (senderFriend == null || !senderFriend.verifiedQr) {
+                                return@forEach
+                            }
+                            val peerPub = peerPubKeys[fromId]
+                            val iv = json.optString("iv", "")
+                            val ct = json.optString("ct", "")
+                            val decBytes = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
+                                decryptBytesFromPeer(myPrivateKey, peerPub, iv, ct)
+                            } else {
+                                null
+                            }
+                            val timeStr = nowTimeString()
+                            val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
+                            if (decBytes != null) {
+                                val saved = if (savePhotosEnabled) saveJpegToGallery(context, decBytes) else false
+                                val label = if (saved) "写真（保存済み）" else "写真（保存なし）"
+                                val imgB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
+                                thread.add(ChatMessage(label, false, timeStr, imageB64 = imgB64))
+                                messagesVersion += 1
+                                val idx = friends.indexOfFirst { it.id == fromId }
+                                val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
+                                if (idx >= 0) {
+                                    val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
+                                    friends[idx] = friends[idx].copy(
+                                        lastMessage = "[写真]",
+                                        lastTime = timeStr,
+                                        unread = unread
+                                    )
+                                }
+                                if (activeChatFriendId != fromId) {
+                                    showLocalNotification(
+                                        context,
+                                        senderName,
+                                        "写真が届きました",
+                                        fromId.hashCode(),
+                                        notifPreviewEnabled
+                                    )
+                                }
+                            } else {
+                                thread.add(ChatMessage("[写真復号不可：鍵不一致または未交換]", false, timeStr))
+                                messagesVersion += 1
+                            }
+                            changed = true
+                        }
+                        "msg_e2ee" -> {
+                            val senderFriend = friends.firstOrNull { it.id == fromId }
+                            if (senderFriend == null || !senderFriend.verifiedQr) {
+                                return@forEach
+                            }
+                            val peerPub = peerPubKeys[fromId]
+                            val iv = json.optString("iv", "")
+                            val ct = json.optString("ct", "")
+                            val text = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
+                                decryptFromPeer(myPrivateKey, peerPub, iv, ct) ?: "[復号失敗：鍵不一致]"
+                            } else {
+                                "[復号不可：公開鍵未交換]"
+                            }
+                            val timeStr = nowTimeString()
+                            val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
+                            thread.add(ChatMessage(text, false, timeStr))
+                            messagesVersion += 1
+                            val idx = friends.indexOfFirst { it.id == fromId }
+                            val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
+                            if (idx >= 0) {
+                                val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
+                                friends[idx] = friends[idx].copy(
+                                    lastMessage = text,
+                                    lastTime = timeStr,
+                                    unread = unread
+                                )
+                            }
+                            if (activeChatFriendId != fromId) {
+                                showLocalNotification(
+                                    context,
+                                    senderName,
+                                    text,
+                                    fromId.hashCode(),
+                                    notifPreviewEnabled
+                                )
+                            }
+                            changed = true
+                        }
+                        "msg" -> {
+                            // フェイルクローズ：平文フォールバックパケットは破棄
+                        }
+                    }
+                }
+                if (changed) {
+                    saveState(context, friends, messagesByFriend, pendingRequests)
+                }
+            }
+            delay(3000)
+        }
+    }
+
+    val activeFriend = friends.firstOrNull { it.id == activeChatFriendId }
+
+    if (activeFriend != null) {
+        BackHandler {
+            activeChatFriendId = null
+            currentTab = MainTab.TALKS
+        }
+        val threadSnapshot = remember(activeFriend.id, messagesVersion) {
+            messagesByFriend[activeFriend.id].orEmpty().toList()
+        }
+        val photoPicker = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.PickVisualMedia()
+        ) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            if (!activeFriend.verifiedQr) {
+                scope.launch { snackbarHostState.showSnackbar("相互QRスキャン完了後に送信できます") }
+                return@rememberLauncherForActivityResult
+            }
+            val peerPub = peerPubKeys[activeFriend.id] ?: return@rememberLauncherForActivityResult
+            val jpegBytes = compressUriToJpegBytes(context, uri) ?: return@rememberLauncherForActivityResult
+            val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes) ?: return@rememberLauncherForActivityResult
+            val timeStr = nowTimeString()
+            val imgB64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+            val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
+            thread.add(ChatMessage("写真（保存なし）", true, timeStr, imageB64 = imgB64))
+            messagesVersion += 1
+            val idx = friends.indexOfFirst { it.id == activeFriend.id }
+            if (idx >= 0) {
+                friends[idx] = friends[idx].copy(lastMessage = "[写真]", lastTime = timeStr, unread = 0)
+            }
+            saveState(context, friends, messagesByFriend, pendingRequests)
+
+            val packet = JSONObject().apply {
+                put("type", "img_e2ee")
+                put("fromId", myInviteCode)
+                put("iv", enc.optString("iv", ""))
+                put("ct", enc.optString("ct", ""))
+            }
+            sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
+        }
+
+        ChatRoomScreen(
+            friend = activeFriend,
+            messages = threadSnapshot,
+            onBack = {
+                activeChatFriendId = null
+                currentTab = MainTab.TALKS
+            },
+            onPickImage = {
+                photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onSend = { text ->
+                val trimmed = text.trim()
+                if (trimmed.isNotEmpty()) {
+                    if (!activeFriend.verifiedQr) {
+                        scope.launch { snackbarHostState.showSnackbar("相互QRスキャン完了後に送信できます") }
+                        return@ChatRoomScreen
+                    }
+                    val peerPub = peerPubKeys[activeFriend.id]
+                    val enc = if (!peerPub.isNullOrBlank()) {
+                        encryptForPeer(myPrivateKey, peerPub, trimmed)
+                    } else {
+                        null
+                    }
+                    if (enc != null) {
+                        val timeStr = nowTimeString()
+                        val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
+                        thread.add(ChatMessage(trimmed, true, timeStr))
+                        messagesVersion += 1
+                        val idx = friends.indexOfFirst { it.id == activeFriend.id }
+                        if (idx >= 0) {
+                            friends[idx] = friends[idx].copy(
+                                lastMessage = trimmed,
+                                lastTime = timeStr,
+                                unread = 0
+                            )
+                        }
+                        saveState(context, friends, messagesByFriend, pendingRequests)
+
+                        val packet = JSONObject().apply {
+                            put("type", "msg_e2ee")
+                            put("fromId", myInviteCode)
+                            put("iv", enc.optString("iv", ""))
+                            put("ct", enc.optString("ct", ""))
+                        }
+                        sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
+                    }
+                }
+            }
+        )
+    } else {
+        Scaffold(
+            containerColor = BgDark,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.navigationBarsPadding()
+                )
+            },
+            topBar = {
+                Surface(
+                    color = SurfaceDark,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = currentTab.label,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        if (currentTab == MainTab.FRIENDS) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { requestQrScan() }) {
+                                    Icon(
+                                        imageVector = Icons.Default.PhotoCamera,
+                                        contentDescription = "QRを読み取る",
+                                        tint = AccentTeal
+                                    )
+                                }
+                                IconButton(onClick = {
+                                    copiedNotice = false
+                                    showAddSheet = true
+                                }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = "友達追加",
+                                        tint = AccentTeal
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            bottomBar = {
+                Surface(
+                    color = SurfaceDark,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                ) {
+                    Column {
+                        HorizontalDivider(color = Color(0xFF2B343F), thickness = 1.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(60.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TabItem(
+                                modifier = Modifier.weight(1f),
+                                label = "友達",
+                                selected = currentTab == MainTab.FRIENDS,
+                                icon = { tint ->
+                                    Icon(
+                                        imageVector = Icons.Default.People,
+                                        contentDescription = null,
+                                        tint = tint
+                                    )
+                                },
+                                onClick = { currentTab = MainTab.FRIENDS }
+                            )
+                            TabItem(
+                                modifier = Modifier.weight(1f),
+                                label = "トークルーム",
+                                selected = currentTab == MainTab.TALKS,
+                                icon = { tint ->
+                                    Icon(
+                                        imageVector = Icons.Default.ChatBubble,
+                                        contentDescription = null,
+                                        tint = tint
+                                    )
+                                },
+                                onClick = { currentTab = MainTab.TALKS }
+                            )
+                            TabItem(
+                                modifier = Modifier.weight(1f),
+                                label = "設定",
+                                selected = currentTab == MainTab.SETTINGS,
+                                icon = { tint ->
+                                    Icon(
+                                        imageVector = Icons.Default.Settings,
+                                        contentDescription = null,
+                                        tint = tint
+                                    )
+                                },
+                                onClick = { currentTab = MainTab.SETTINGS }
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                when (currentTab) {
+                    MainTab.FRIENDS -> FriendsTab(
+                        friends = friends,
+                        pendingRequests = pendingRequests,
+                        onApprove = { req ->
+                            val existingPub = peerPubKeys[req.fromId]
+                            if (!existingPub.isNullOrBlank() && req.fromPubKey.isNotBlank() && existingPub != req.fromPubKey) {
+                                pendingRequests.removeAll { it.fromId == req.fromId }
+                                saveState(context, friends, messagesByFriend, pendingRequests)
+                                return@FriendsTab
+                            }
+                            pendingRequests.removeAll { it.fromId == req.fromId }
+                            if (req.fromPubKey.isNotBlank()) {
+                                peerPubKeys[req.fromId] = req.fromPubKey
+                                savePeerPubKeys(context, peerPubKeys)
+                            }
+                            if (friends.none { it.id == req.fromId }) {
+                                friends.add(
+                                    0,
+                                    FriendItem(req.fromId, req.fromName, "E2EE鍵交換完了・相互追加済み", nowTimeString(), 0, false)
+                                )
+                            }
+                            if (!authTokens.containsKey(req.fromId)) {
+                                authTokens[req.fromId] = generateAuthToken()
+                                saveAuthTokens(context, authTokens)
+                            }
+                            saveState(context, friends, messagesByFriend, pendingRequests)
+                            val acceptPacket = JSONObject().apply {
+                                put("type", "friend_accept")
+                                put("fromId", myInviteCode)
+                                put("fromName", "Friend-${myInviteCode.takeLast(4)}")
+                                put("pubKey", myPublicKeyB64)
+                            }
+                            sendRelayPacket(req.fromId, acceptPacket) { /* 承認返信完了 */ }
+                        },
+                        onReject = { req ->
+                            pendingRequests.removeAll { it.fromId == req.fromId }
+                            saveState(context, friends, messagesByFriend, pendingRequests)
+                        },
+                        onOpenChat = { friend ->
+                            val idx = friends.indexOfFirst { it.id == friend.id }
+                            if (idx >= 0) {
+                                friends[idx] = friends[idx].copy(unread = 0)
+                                saveState(context, friends, messagesByFriend, pendingRequests)
+                            }
+                            activeChatFriendId = friend.id
+                        }
+                    )
+                    MainTab.TALKS -> TalksTab(
+                        friends = friends,
+                        onOpenChat = { friend ->
+                            val idx = friends.indexOfFirst { it.id == friend.id }
+                            if (idx >= 0) {
+                                friends[idx] = friends[idx].copy(unread = 0)
+                                saveState(context, friends, messagesByFriend, pendingRequests)
+                            }
+                            activeChatFriendId = friend.id
+                        }
+                    )
+                    MainTab.SETTINGS -> SettingsTab(
+                        selfId = myInviteCode,
+                        verifiedFriendCount = friends.count { it.verifiedQr },
+                        savePhotosEnabled = savePhotosEnabled,
+                        notifPreviewEnabled = notifPreviewEnabled,
+                        onToggleSavePhotos = { enabled ->
+                            savePhotosEnabled = enabled
+                            prefs.edit().putBoolean(KEY_SAVE_PHOTOS, enabled).apply()
+                        },
+                        onToggleNotifPreview = { enabled ->
+                            notifPreviewEnabled = enabled
+                            prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
+                        },
+                        onCopyId = {
+                            val cm = context.getSystemService(ClipboardManager::class.java)
+                            cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
+                        },
+                        onShowQr = { showQrDialog = true }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showAddSheet) {
+        var pasteCode by remember { mutableStateOf("") }
+        var tempName by remember { mutableStateOf("") }
+        var statusMsg by remember { mutableStateOf<String?>(null) }
+
+        ModalBottomSheet(
+            onDismissRequest = { showAddSheet = false },
+            containerColor = SurfaceDark,
+            contentColor = TextPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .imePadding()
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "自分の招待コード（初回固定・1アプリ1QR）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Surface(
+                    color = BgDark,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Color(0xFF2F3A46)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = myInviteCode,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
+                                    copiedNotice = true
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentTeal,
+                                    contentColor = BgDark
+                                )
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (copiedNotice) "コピー済み" else "コピー")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    showAddSheet = false
+                                    showQrDialog = true
+                                },
+                                border = BorderStroke(1.dp, AccentTeal)
+                            ) {
+                                Icon(Icons.Default.QrCode2, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("QRを表示", color = AccentTeal)
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = Color(0xFF2B343F))
+                Text(
+                    text = "相手のIDを貼って申請する",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                OutlinedTextField(
+                    value = tempName,
+                    onValueChange = { tempName = it },
+                    label = { Text("表示名（任意）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AccentTeal,
+                        unfocusedBorderColor = Color(0xFF394452)
+                    )
+                )
+                OutlinedTextField(
+                    value = pasteCode,
+                    onValueChange = {
+                        pasteCode = it
+                        statusMsg = null
+                    },
+                    label = { Text("相手の招待コード / ID を貼り付け") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AccentTeal,
+                        unfocusedBorderColor = Color(0xFF394452)
+                    )
+                )
+                if (statusMsg != null) {
+                    Text(
+                        text = statusMsg.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AccentTeal
+                    )
+                }
+                Button(
+                    onClick = {
+                        val code = normalizeId(pasteCode)
+                        when {
+                            code.isEmpty() -> statusMsg = "IDを貼り付けてください"
+                            code == myInviteCode -> statusMsg = "自分のIDは追加できません"
+                            !isValidRelayId(code) -> statusMsg = "ID形式が正しくありません（KR-...）"
+                            friends.any { friend -> friend.id == code } ->
+                                statusMsg = "すでに登録済みです（上書きしません）"
+                            else -> {
+                                val display = tempName.trim().ifEmpty { "Friend-${code.takeLast(4)}" }
+                                if (!authTokens.containsKey(code)) {
+                                    authTokens[code] = generateAuthToken()
+                                    saveAuthTokens(context, authTokens)
+                                }
+                                val updated = friends.toMutableList().apply {
+                                    add(0, FriendItem(code, display, "申請中（相手の承認待ち）", nowTimeString(), 0, false))
+                                }
+                                friends.clear()
+                                friends.addAll(updated)
+                                saveState(context, friends, messagesByFriend, pendingRequests)
+
+                                val reqPacket = JSONObject().apply {
+                                    put("type", "friend_request")
+                                    put("fromId", myInviteCode)
+                                    put("fromName", "Friend-${myInviteCode.takeLast(4)}")
+                                    put("pubKey", myPublicKeyB64)
+                                }
+                                sendRelayPacket(code, reqPacket) { /* オフライン時は一覧に残る */ }
+                                showAddSheet = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = BubbleMine, contentColor = TextPrimary)
+                ) {
+                    Text("申請を送る")
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+    if (showQrDialog) {
+        val qrBitmap = remember(myQrPayload) { generateQrBitmap(myQrPayload, 640) }
+        Dialog(onDismissRequest = { showQrDialog = false }) {
+            Surface(
+                color = SurfaceDark,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("自分のQRコード", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    Text("相互スキャンで追加されます（1アプリ1QR）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    if (qrBitmap != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White)
+                                .padding(14.dp)
+                        ) {
+                            Image(
+                                bitmap = qrBitmap.asImageBitmap(),
+                                contentDescription = "自分のQRコード",
+                                modifier = Modifier.size(260.dp)
+                            )
+                        }
+                    }
+                    Text(myInviteCode, style = MaterialTheme.typography.labelMedium, color = AccentTeal)
+                    Button(
+                        onClick = { showQrDialog = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
+                    ) {
+                        Text("閉じる")
+                    }
+                }
+            }
+        }
+    }
+
+    if (showQrScanner) {
+        QrScannerDialog(
+            onDismiss = { showQrScanner = false },
+            onScanned = { raw ->
+                showQrScanner = false
+                val parsed = parsePrimaQrPayload(raw)
+                if (parsed == null) {
+                    scope.launch { snackbarHostState.showSnackbar("PRIMAのQRコードではありません") }
+                } else if (parsed.id == myInviteCode) {
+                    scope.launch { snackbarHostState.showSnackbar("自分のQRコードは追加できません") }
+                } else {
+                    scannedCandidate = parsed
+                }
+            }
+        )
+    }
+
+    val candidate = scannedCandidate
+    if (candidate != null) {
+        AlertDialog(
+            onDismissRequest = { scannedCandidate = null },
+            containerColor = SurfaceDark,
+            title = { Text("QR検証済みで追加しますか？", color = TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("ID: ${candidate.id}", color = AccentTeal, style = MaterialTheme.typography.bodyMedium)
+                    Text("相手側もあなたのQRを読むと相互通信が有効になります。", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val existingPub = peerPubKeys[candidate.id]
+                        if (!existingPub.isNullOrBlank() && existingPub != candidate.pubKeyB64) {
+                            scannedCandidate = null
+                            scope.launch { snackbarHostState.showSnackbar("登録済みの公開鍵と一致しません") }
+                            return@Button
+                        }
+                        peerPubKeys[candidate.id] = candidate.pubKeyB64
+                        savePeerPubKeys(context, peerPubKeys)
+                        if (!authTokens.containsKey(candidate.id)) {
+                            authTokens[candidate.id] = generateAuthToken()
+                            saveAuthTokens(context, authTokens)
+                        }
+                        val defaultName = "Friend-${candidate.id.takeLast(4)}"
+                        val idx = friends.indexOfFirst { it.id == candidate.id }
+                        if (idx >= 0) {
+                            friends[idx] = friends[idx].copy(
+                                verifiedQr = true,
+                                lastMessage = "QR検証済み（相手側もスキャン待ち）",
+                                lastTime = nowTimeString()
+                            )
+                        } else {
+                            friends.add(
+                                0,
+                                FriendItem(
+                                    id = candidate.id,
+                                    name = defaultName,
+                                    lastMessage = "QR検証済み（相手側もスキャン待ち）",
+                                    lastTime = nowTimeString(),
+                                    unread = 0,
+                                    verifiedQr = true
+                                )
+                            )
+                        }
+                        pendingRequests.removeAll { it.fromId == candidate.id }
+                        saveState(context, friends, messagesByFriend, pendingRequests)
+                        scannedCandidate = null
+                        scope.launch { snackbarHostState.showSnackbar("QR検証済みとして追加しました") }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
+                ) {
+                    Text("追加")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { scannedCandidate = null }) {
+                    Text("キャンセル", color = TextMuted)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun QrScannerDialog(
+    onDismiss: () -> Unit,
+    onScanned: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var emitted by remember { mutableStateOf(false) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = BgDark,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("QRコードを読み取り", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "閉じる", tint = TextPrimary)
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(320.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black)
+                ) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            val previewView = PreviewView(ctx)
+                            val future = ProcessCameraProvider.getInstance(ctx)
+                            future.addListener({
+                                val provider = future.get()
+                                val preview = Preview.Builder().build().also {
+                                    it.setSurfaceProvider(previewView.surfaceProvider)
+                                }
+                                val analysis = ImageAnalysis.Builder()
+                                    .setTargetResolution(Size(1280, 720))
+                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                    .build()
+                                val reader = MultiFormatReader().apply {
+                                    setHints(
+                                        mapOf(
+                                            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                                            DecodeHintType.TRY_HARDER to true
+                                        )
+                                    )
+                                }
+                                analysis.setAnalyzer(scanExecutor) { image ->
+                                    if (emitted) {
+                                        image.close()
+                                        return@setAnalyzer
+                                    }
+                                    try {
+                                        val yPlane = image.planes[0]
+                                        val rotation = image.imageInfo.rotationDegrees
+                                        val extracted = extractCroppedRotatedYuv(
+                                            yBuffer = yPlane.buffer,
+                                            width = image.width,
+                                            height = image.height,
+                                            rowStride = yPlane.rowStride,
+                                            rotationDegrees = rotation
+                                        )
+                                        if (extracted != null) {
+                                            val (data, w, h) = extracted
+                                            val source = PlanarYUVLuminanceSource(data, w, h, 0, 0, w, h, false)
+                                            val text = decodeQrFromLuminance(source, reader)
+                                            if (!text.isNullOrBlank()) {
+                                                emitted = true
+                                                provider.unbindAll()
+                                                mainHandler.post { onScanned(text) }
+                                            }
+                                        }
+                                    } catch (_: Exception) {
+                                        // 未検出フレームは無視
+                                    } finally {
+                                        image.close()
+                                    }
+                                }
+                                try {
+                                    provider.unbindAll()
+                                    provider.bindToLifecycle(
+                                        lifecycleOwner,
+                                        CameraSelector.DEFAULT_BACK_CAMERA,
+                                        preview,
+                                        analysis
+                                    )
+                                } catch (_: Exception) {
+                                    // 初期化失敗時は閉じる操作で復帰
+                                }
+                            }, ContextCompat.getMainExecutor(ctx))
+                            previewView
+                        }
+                    )
+                }
+                Text("相手のQRコードを枠内に合わせてください", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                ProcessCameraProvider.getInstance(context).get().unbindAll()
+            } catch (_: Exception) {
+                // 破棄時エラー無視
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabItem(
+    modifier: Modifier,
+    label: String,
+    selected: Boolean,
+    icon: @Composable (Color) -> Unit,
+    onClick: () -> Unit
+) {
+    val tint = if (selected) AccentTeal else TextMuted
+    Column(
+        modifier = modifier
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        icon(tint)
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun FriendsTab(
+    friends: List<FriendItem>,
+    pendingRequests: List<PendingRequest>,
+    onApprove: (PendingRequest) -> Unit,
+    onReject: (PendingRequest) -> Unit,
+    onOpenChat: (FriendItem) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp)
+    ) {
+        if (pendingRequests.isNotEmpty()) {
+            item {
+                Text(
+                    text = "承認待ちの申請（${pendingRequests.size}件）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AccentTeal,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+            items(pendingRequests, key = { "req-${it.fromId}" }) { req ->
+                Surface(
+                    color = SurfaceDark,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AvatarCircle(name = req.fromName)
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(req.fromName, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                            Text(req.fromId, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Button(
+                            onClick = { onApprove(req) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
+                        ) {
+                            Text("承認", style = MaterialTheme.typography.labelMedium)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Button(
+                            onClick = { onReject(req) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = BubblePeer, contentColor = TextPrimary)
+                        ) {
+                            Text("拒否", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+            item {
+                Spacer(Modifier.height(6.dp))
+                HorizontalDivider(color = Color(0xFF2B343F))
+            }
+        }
+        items(friends, key = { it.id }) { friend ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenChat(friend) }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AvatarCircle(name = friend.name)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(friend.name, color = TextPrimary, fontWeight = FontWeight.Medium)
+                        if (friend.verifiedQr) {
+                            Spacer(Modifier.width(6.dp))
+                            Text("QR確認済", style = MaterialTheme.typography.labelSmall, color = AccentTeal)
+                        }
+                    }
+                    Text(friend.id, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730), modifier = Modifier.padding(start = 68.dp))
+        }
+    }
+}
+
+@Composable
+private fun TalksTab(
+    friends: List<FriendItem>,
+    onOpenChat: (FriendItem) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp)
+    ) {
+        items(friends, key = { it.id }) { friend ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenChat(friend) }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AvatarCircle(name = friend.name)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Text(friend.lastTime, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = friend.lastMessage,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (friend.unread > 0) {
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(AccentTeal)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = friend.unread.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = BgDark,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730), modifier = Modifier.padding(start = 68.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsTab(
+    selfId: String,
+    verifiedFriendCount: Int,
+    savePhotosEnabled: Boolean,
+    notifPreviewEnabled: Boolean,
+    onToggleSavePhotos: (Boolean) -> Unit,
+    onToggleNotifPreview: (Boolean) -> Unit,
+    onCopyId: () -> Unit,
+    onShowQr: () -> Unit
+) {
+    var copiedNotice by remember { mutableStateOf(false) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 12.dp)
+    ) {
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("自分の端末ID（初回固定・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                Text(selfId, style = MaterialTheme.typography.bodyMedium, color = AccentTeal)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onCopyId()
+                            copiedNotice = true
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = BubblePeer, contentColor = TextPrimary)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (copiedNotice) "コピー済み" else "コピー")
+                    }
+                    OutlinedButton(
+                        onClick = onShowQr,
+                        border = BorderStroke(1.dp, AccentTeal)
+                    ) {
+                        Icon(Icons.Default.QrCode2, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("QRを表示", color = AccentTeal)
+                    }
+                }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("受信写真を端末に保存", color = TextPrimary, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = if (savePhotosEnabled) "ON（Pictures/PRIMA に保存）" else "OFF（アプリ内表示のみ）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                }
+                Switch(
+                    checked = savePhotosEnabled,
+                    onCheckedChange = onToggleSavePhotos
+                )
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("通知プレビューを表示", color = TextPrimary, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = if (notifPreviewEnabled) "ON（送信者名と本文を表示）" else "OFF（内容を隠す）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                }
+                Switch(
+                    checked = notifPreviewEnabled,
+                    onCheckedChange = onToggleNotifPreview
+                )
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            ) {
+                Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(2.dp))
+                Text("リレー通信: $RELAY_BASE_URL（E2EE・写真・通知対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+    }
+}
+
+@Composable
+private fun ChatRoomScreen(
+    friend: FriendItem,
+    messages: List<ChatMessage>,
+    onBack: () -> Unit,
+    onPickImage: () -> Unit,
+    onSend: (String) -> Unit
+) {
+    var draft by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    Scaffold(
+        containerColor = BgDark,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            Surface(
+                color = SurfaceDark,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "戻る",
+                            tint = TextPrimary
+                        )
+                    }
+                    AvatarCircle(name = friend.name)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Text(friend.id, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    }
+                }
+            }
+        },
+        bottomBar = {
+            Surface(
+                color = SurfaceDark,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onPickImage) {
+                        Icon(
+                            imageVector = Icons.Default.Image,
+                            contentDescription = "写真送信",
+                            tint = AccentTeal
+                        )
+                    }
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        placeholder = { Text("メッセージ（E2EE）", color = TextMuted) },
+                        modifier = Modifier.weight(1f),
+                        maxLines = 4,
+                        shape = RoundedCornerShape(20.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentTeal,
+                            unfocusedBorderColor = Color(0xFF394452),
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    IconButton(
+                        onClick = {
+                            if (draft.isNotBlank()) {
+                                onSend(draft)
+                                draft = ""
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(AccentTeal)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "送信",
+                            tint = BgDark
+                        )
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(messages) { msg ->
+                val bitmap = remember(msg.imageB64) { decodeBitmapBase64(msg.imageB64) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start
+                ) {
+                    Surface(
+                        color = if (msg.isMine) BubbleMine else BubblePeer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.padding(
+                            start = if (msg.isMine) 56.dp else 0.dp,
+                            end = if (msg.isMine) 0.dp else 56.dp
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 240.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                )
+                                Spacer(Modifier.height(4.dp))
+                            }
+                            Text(msg.text, color = TextPrimary)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = msg.time,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted,
+                                modifier = Modifier.align(Alignment.End)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AvatarCircle(name: String) {
+    val initial = name.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(Color(0xFF2B3642)),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(initial, color = AccentTeal, fontWeight = FontWeight.Bold)
+    }
+}
