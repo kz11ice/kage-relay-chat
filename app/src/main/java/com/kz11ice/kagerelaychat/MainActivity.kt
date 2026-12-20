@@ -199,9 +199,66 @@ private const val KEY_SELF_EC_PUB = "self_ec_pub_v1"
 private const val KEY_PEER_PUBKEYS = "peer_ec_pubkeys_v1"
 private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
 private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
+private const val KEY_SEEN_MSG_IDS = "seen_msg_ids_v1"
+
+private const val MAX_SEEN_MSG_IDS = 200
+private const val MAX_CLOCK_SKEW_MS = 5 * 60 * 1000L
 
 private val networkExecutor = Executors.newSingleThreadExecutor()
 private val mainHandler = Handler(Looper.getMainLooper())
+
+private fun generateMsgId(): String {
+    val bytes = ByteArray(8)
+    SecureRandom().nextBytes(bytes)
+    return bytes.joinToString("") { "%02x".format(it) }
+}
+
+private fun buildPacketAad(fromId: String, type: String, msgId: String, ts: Long): ByteArray =
+    "$fromId|$type|$msgId|$ts".toByteArray(Charsets.UTF_8)
+
+private fun isTimestampFresh(ts: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
+    if (ts <= 0L) return false
+    return kotlin.math.abs(nowMs - ts) <= MAX_CLOCK_SKEW_MS
+}
+
+private fun loadSeenMsgIds(context: Context): ArrayDeque<String> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_SEEN_MSG_IDS, null) ?: return ArrayDeque()
+    return try {
+        val arr = JSONArray(raw)
+        val q = ArrayDeque<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val id = arr.optString(i, "")
+            if (id.isNotBlank()) q.addLast(id)
+        }
+        q
+    } catch (_: Exception) {
+        ArrayDeque()
+    }
+}
+
+private fun saveSeenMsgIds(context: Context, seenIds: ArrayDeque<String>) {
+    val arr = JSONArray()
+    seenIds.forEach { arr.put(it) }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_SEEN_MSG_IDS, arr.toString())
+        .apply()
+}
+
+private fun markMsgIdSeenIfNew(
+    context: Context,
+    seenIds: ArrayDeque<String>,
+    msgId: String
+): Boolean {
+    if (msgId.isBlank() || seenIds.contains(msgId)) return false
+    seenIds.addLast(msgId)
+    while (seenIds.size > MAX_SEEN_MSG_IDS) {
+        seenIds.removeFirst()
+    }
+    saveSeenMsgIds(context, seenIds)
+    return true
+}
 
 private fun buildPrimaQrPayload(selfId: String, pubKeyB64: String): String =
     "PRIMA:1:$selfId:$pubKeyB64"
@@ -474,13 +531,19 @@ private fun deriveSharedAesKey(selfPrivate: PrivateKey, peerPubB64: String): Sec
     }
 }
 
-private fun encryptBytesForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainBytes: ByteArray): JSONObject? {
+private fun encryptBytesForPeer(
+    selfPrivate: PrivateKey,
+    peerPubB64: String,
+    plainBytes: ByteArray,
+    aad: ByteArray? = null
+): JSONObject? {
     val key = deriveSharedAesKey(selfPrivate, peerPubB64) ?: return null
     return try {
         val iv = ByteArray(12)
         SecureRandom().nextBytes(iv)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        if (aad != null) cipher.updateAAD(aad)
         val ct = cipher.doFinal(plainBytes)
         JSONObject().apply {
             put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
@@ -491,24 +554,42 @@ private fun encryptBytesForPeer(selfPrivate: PrivateKey, peerPubB64: String, pla
     }
 }
 
-private fun decryptBytesFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): ByteArray? {
+private fun decryptBytesFromPeer(
+    selfPrivate: PrivateKey,
+    peerPubB64: String,
+    ivB64: String,
+    ctB64: String,
+    aad: ByteArray? = null
+): ByteArray? {
     val key = deriveSharedAesKey(selfPrivate, peerPubB64) ?: return null
     return try {
         val iv = Base64.decode(ivB64, Base64.NO_WRAP)
         val ct = Base64.decode(ctB64, Base64.NO_WRAP)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        if (aad != null) cipher.updateAAD(aad)
         cipher.doFinal(ct)
     } catch (_: Exception) {
         null
     }
 }
 
-private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainText: String): JSONObject? =
-    encryptBytesForPeer(selfPrivate, peerPubB64, plainText.toByteArray(Charsets.UTF_8))
+private fun encryptForPeer(
+    selfPrivate: PrivateKey,
+    peerPubB64: String,
+    plainText: String,
+    aad: ByteArray? = null
+): JSONObject? =
+    encryptBytesForPeer(selfPrivate, peerPubB64, plainText.toByteArray(Charsets.UTF_8), aad)
 
-private fun decryptFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): String? =
-    decryptBytesFromPeer(selfPrivate, peerPubB64, ivB64, ctB64)?.toString(Charsets.UTF_8)
+private fun decryptFromPeer(
+    selfPrivate: PrivateKey,
+    peerPubB64: String,
+    ivB64: String,
+    ctB64: String,
+    aad: ByteArray? = null
+): String? =
+    decryptBytesFromPeer(selfPrivate, peerPubB64, ivB64, ctB64, aad)?.toString(Charsets.UTF_8)
 
 private fun compressUriToJpegBytes(context: Context, uri: Uri, maxSide: Int = 900, quality: Int = 70): ByteArray? {
     return try {
@@ -821,6 +902,7 @@ private fun PrimaApp(
     val myQrPayload = remember(myInviteCode, myPublicKeyB64) { buildPrimaQrPayload(myInviteCode, myPublicKeyB64) }
     val peerPubKeys = remember { loadStringMap(context, KEY_PEER_PUBKEYS) }
     val authTokens = remember { loadStringMap(context, KEY_AUTH_TOKENS) }
+    val seenMsgIds = remember { loadSeenMsgIds(context) }
     val loaded = remember { loadState(context) }
 
     var currentTab by remember { mutableStateOf(MainTab.TALKS) }
@@ -940,15 +1022,21 @@ private fun PrimaApp(
                         "img_e2ee" -> {
                             val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
                             if (!senderFriend.verifiedQr) return@forEach
+                            val msgId = json.optString("msgId", "")
+                            val ts = json.optLong("ts", 0L)
+                            if (msgId.isBlank() || !isTimestampFresh(ts)) return@forEach
+                            if (seenMsgIds.contains(msgId)) return@forEach
                             val peerPub = peerPubKeys[fromId]
                             val iv = json.optString("iv", "")
                             val ct = json.optString("ct", "")
+                            val aad = buildPacketAad(fromId, type, msgId, ts)
                             val decBytes = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
-                                decryptBytesFromPeer(myPrivateKey, peerPub, iv, ct)
+                                decryptBytesFromPeer(myPrivateKey, peerPub, iv, ct, aad)
                             } else {
                                 null
                             }
                             if (decBytes != null) {
+                                if (!markMsgIdSeenIfNew(context, seenMsgIds, msgId)) return@forEach
                                 val saved = if (savePhotosEnabled) saveJpegToGallery(context, decBytes) else false
                                 val label = if (saved) "写真（保存済み）" else "写真（保存なし）"
                                 appendIncomingMessage(
@@ -958,22 +1046,32 @@ private fun PrimaApp(
                                     imageB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
                                 )
                             } else {
-                                appendIncomingMessage(fromId, "[写真復号不可：鍵不一致または未交換]", "[写真]")
+                                appendIncomingMessage(fromId, "[写真復号不可：鍵または認証データ不一致]", "[写真]")
                             }
                             changed = true
                         }
                         "msg_e2ee" -> {
                             val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
                             if (!senderFriend.verifiedQr) return@forEach
+                            val msgId = json.optString("msgId", "")
+                            val ts = json.optLong("ts", 0L)
+                            if (msgId.isBlank() || !isTimestampFresh(ts)) return@forEach
+                            if (seenMsgIds.contains(msgId)) return@forEach
                             val peerPub = peerPubKeys[fromId]
                             val iv = json.optString("iv", "")
                             val ct = json.optString("ct", "")
+                            val aad = buildPacketAad(fromId, type, msgId, ts)
                             val text = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
-                                decryptFromPeer(myPrivateKey, peerPub, iv, ct) ?: "[復号失敗：鍵不一致]"
+                                decryptFromPeer(myPrivateKey, peerPub, iv, ct, aad)
                             } else {
-                                "[復号不可：公開鍵未交換]"
+                                null
                             }
-                            appendIncomingMessage(fromId, text, text)
+                            if (text != null) {
+                                if (!markMsgIdSeenIfNew(context, seenMsgIds, msgId)) return@forEach
+                                appendIncomingMessage(fromId, text, text)
+                            } else {
+                                appendIncomingMessage(fromId, "[復号失敗：鍵または認証データ不一致]", "[復号失敗]")
+                            }
                             changed = true
                         }
                         "msg" -> Unit // フェイルクローズ：平文フォールバック破棄
@@ -1010,7 +1108,10 @@ private fun PrimaApp(
             }
             val peerPub = peerPubKeys[activeFriend.id] ?: return@rememberLauncherForActivityResult
             val jpegBytes = compressUriToJpegBytes(context, uri) ?: return@rememberLauncherForActivityResult
-            val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes) ?: return@rememberLauncherForActivityResult
+            val msgId = generateMsgId()
+            val ts = System.currentTimeMillis()
+            val aad = buildPacketAad(myInviteCode, "img_e2ee", msgId, ts)
+            val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes, aad) ?: return@rememberLauncherForActivityResult
             appendOutgoingMessage(
                 friendId = activeFriend.id,
                 text = "写真（保存なし）",
@@ -1019,6 +1120,8 @@ private fun PrimaApp(
                 packet = JSONObject().apply {
                     put("type", "img_e2ee")
                     put("fromId", myInviteCode)
+                    put("msgId", msgId)
+                    put("ts", ts)
                     put("iv", enc.optString("iv", ""))
                     put("ct", enc.optString("ct", ""))
                 }
@@ -1041,7 +1144,10 @@ private fun PrimaApp(
                     return@ChatRoomScreen
                 }
                 val peerPub = peerPubKeys[activeFriend.id] ?: return@ChatRoomScreen
-                val enc = encryptForPeer(myPrivateKey, peerPub, trimmed) ?: return@ChatRoomScreen
+                val msgId = generateMsgId()
+                val ts = System.currentTimeMillis()
+                val aad = buildPacketAad(myInviteCode, "msg_e2ee", msgId, ts)
+                val enc = encryptForPeer(myPrivateKey, peerPub, trimmed, aad) ?: return@ChatRoomScreen
                 appendOutgoingMessage(
                     friendId = activeFriend.id,
                     text = trimmed,
@@ -1049,6 +1155,8 @@ private fun PrimaApp(
                     packet = JSONObject().apply {
                         put("type", "msg_e2ee")
                         put("fromId", myInviteCode)
+                        put("msgId", msgId)
+                        put("ts", ts)
                         put("iv", enc.optString("iv", ""))
                         put("ct", enc.optString("ct", ""))
                     }
