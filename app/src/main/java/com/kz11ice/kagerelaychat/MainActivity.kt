@@ -62,7 +62,6 @@ import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.People
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -134,7 +133,7 @@ private val TextPrimary = Color(0xFFE6EDF3)
 private val TextMuted = Color(0xFF9AA7B2)
 
 private const val RELAY_BASE_URL = "https://kage-relay-chat.anonymous-jp1306.workers.dev"
-private const val NOTIF_CHANNEL_ID = "kage_msg_high"
+private const val NOTIF_CHANNEL_ID = "prima_msg_high"
 
 private enum class MainTab(val label: String) {
     FRIENDS("友達"),
@@ -164,7 +163,7 @@ private data class ChatMessage(
     val imageB64: String? = null
 )
 
-private val KageDarkScheme = darkColorScheme(
+private val PrimaDarkScheme = darkColorScheme(
     primary = AccentTeal,
     background = BgDark,
     surface = SurfaceDark,
@@ -199,7 +198,7 @@ private fun ensureNotificationChannel(context: Context) {
             "メッセージ通知",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "KageRelayの新着メッセージと申請"
+            description = "PRIMAの新着メッセージと申請"
             enableVibration(true)
             setSound(soundUri, attrs)
         }
@@ -238,7 +237,7 @@ private fun showLocalNotification(
     }
     val notification = builder
         .setSmallIcon(R.drawable.app_icon)
-        .setContentTitle(if (showPreview) title else "KageRelay")
+        .setContentTitle(if (showPreview) title else "PRIMA")
         .setContentText(displayBody)
         .setAutoCancel(true)
         .setContentIntent(pi)
@@ -250,12 +249,12 @@ private fun showLocalNotification(
 
 private fun saveJpegToGallery(context: Context, jpegBytes: ByteArray): Boolean {
     return try {
-        val fileName = "KageRelay_${System.currentTimeMillis()}.jpg"
+        val fileName = "PRIMA_${System.currentTimeMillis()}.jpg"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/KageRelay")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/PRIMA")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
@@ -298,15 +297,8 @@ private fun getOrCreateSelfId(context: Context): String {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val existing = prefs.getString(KEY_SELF_ID, null)
     if (!existing.isNullOrBlank()) return existing
-    return regenerateSelfId(context)
-}
-
-private fun regenerateSelfId(context: Context): String {
     val newId = generateStrongId()
-    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .putString(KEY_SELF_ID, newId)
-        .apply()
+    prefs.edit().putString(KEY_SELF_ID, newId).apply()
     return newId
 }
 
@@ -315,13 +307,9 @@ private fun getOrCreateSelfKeyPair(context: Context): Pair<PrivateKey, String> {
     val privB64 = prefs.getString(KEY_SELF_EC_PRIV, null)
     val pubB64 = prefs.getString(KEY_SELF_EC_PUB, null)
     if (!privB64.isNullOrBlank() && !pubB64.isNullOrBlank()) {
-        try {
-            val kf = KeyFactory.getInstance("EC")
-            val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(privB64, Base64.NO_WRAP)))
-            return priv to pubB64
-        } catch (_: Exception) {
-            // 再生成へフォールバック
-        }
+        val kf = KeyFactory.getInstance("EC")
+        val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(privB64, Base64.NO_WRAP)))
+        return priv to pubB64
     }
     val kpg = KeyPairGenerator.getInstance("EC")
     kpg.initialize(ECGenParameterSpec("secp256r1"))
@@ -697,8 +685,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         ensureNotificationChannel(this)
         setContent {
-            MaterialTheme(colorScheme = KageDarkScheme) {
-                KageRelayApp()
+            MaterialTheme(colorScheme = PrimaDarkScheme) {
+                PrimaApp()
             }
         }
     }
@@ -706,7 +694,7 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun KageRelayApp() {
+private fun PrimaApp() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
@@ -727,7 +715,7 @@ private fun KageRelayApp() {
         }
     }
 
-    var myInviteCode by remember { mutableStateOf(getOrCreateSelfId(context)) }
+    val myInviteCode = remember { getOrCreateSelfId(context) }
     val keyPair = remember { getOrCreateSelfKeyPair(context) }
     val myPrivateKey = keyPair.first
     val myPublicKeyB64 = keyPair.second
@@ -787,6 +775,10 @@ private fun KageRelayApp() {
                         "friend_request" -> {
                             val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
                             val fromPub = json.optString("pubKey", "")
+                            val existingPub = peerPubKeys[fromId]
+                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) {
+                                return@forEach
+                            }
                             if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
                                 pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
                                 showLocalNotification(
@@ -802,6 +794,10 @@ private fun KageRelayApp() {
                         "friend_accept" -> {
                             val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
                             val fromPub = json.optString("pubKey", "")
+                            val existingPub = peerPubKeys[fromId]
+                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) {
+                                return@forEach
+                            }
                             if (fromPub.isNotBlank()) {
                                 peerPubKeys[fromId] = fromPub
                                 savePeerPubKeys(context, peerPubKeys)
@@ -861,7 +857,7 @@ private fun KageRelayApp() {
                                     )
                                 }
                             } else {
-                                thread.add(ChatMessage("[写真復号不可]", false, timeStr))
+                                thread.add(ChatMessage("[写真復号不可：鍵不一致または未交換]", false, timeStr))
                                 messagesVersion += 1
                             }
                             changed = true
@@ -906,38 +902,7 @@ private fun KageRelayApp() {
                             changed = true
                         }
                         "msg" -> {
-                            val text = json.optString("text", "")
-                            if (text.isNotBlank()) {
-                                val timeStr = nowTimeString()
-                                val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
-                                thread.add(ChatMessage(text, false, timeStr))
-                                messagesVersion += 1
-                                val idx = friends.indexOfFirst { it.id == fromId }
-                                val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
-                                if (idx >= 0) {
-                                    val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
-                                    friends[idx] = friends[idx].copy(
-                                        lastMessage = text,
-                                        lastTime = timeStr,
-                                        unread = unread
-                                    )
-                                } else {
-                                    friends.add(
-                                        0,
-                                        FriendItem(fromId, senderName, text, timeStr, 1)
-                                    )
-                                }
-                                if (activeChatFriendId != fromId) {
-                                    showLocalNotification(
-                                        context,
-                                        senderName,
-                                        text,
-                                        fromId.hashCode(),
-                                        notifPreviewEnabled
-                                    )
-                                }
-                                changed = true
-                            }
+                            // フェイルクローズ：平文フォールバックパケットは破棄
                         }
                     }
                 }
@@ -999,8 +964,6 @@ private fun KageRelayApp() {
             onSend = { text ->
                 val trimmed = text.trim()
                 if (trimmed.isNotEmpty()) {
-                    val timeStr = nowTimeString()
-                    val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
                     val peerPub = peerPubKeys[activeFriend.id]
                     val enc = if (!peerPub.isNullOrBlank()) {
                         encryptForPeer(myPrivateKey, peerPub, trimmed)
@@ -1008,6 +971,8 @@ private fun KageRelayApp() {
                         null
                     }
                     if (enc != null) {
+                        val timeStr = nowTimeString()
+                        val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
                         thread.add(ChatMessage(trimmed, true, timeStr))
                         messagesVersion += 1
                         val idx = friends.indexOfFirst { it.id == activeFriend.id }
@@ -1025,25 +990,6 @@ private fun KageRelayApp() {
                             put("fromId", myInviteCode)
                             put("iv", enc.optString("iv", ""))
                             put("ct", enc.optString("ct", ""))
-                        }
-                        sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
-                    } else {
-                        thread.add(ChatMessage(trimmed, true, timeStr))
-                        messagesVersion += 1
-                        val idx = friends.indexOfFirst { it.id == activeFriend.id }
-                        if (idx >= 0) {
-                            friends[idx] = friends[idx].copy(
-                                lastMessage = trimmed,
-                                lastTime = timeStr,
-                                unread = 0
-                            )
-                        }
-                        saveState(context, friends, messagesByFriend, pendingRequests)
-
-                        val packet = JSONObject().apply {
-                            put("type", "msg")
-                            put("fromId", myInviteCode)
-                            put("text", trimmed)
                         }
                         sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
                     }
@@ -1159,6 +1105,12 @@ private fun KageRelayApp() {
                         friends = friends,
                         pendingRequests = pendingRequests,
                         onApprove = { req ->
+                            val existingPub = peerPubKeys[req.fromId]
+                            if (!existingPub.isNullOrBlank() && req.fromPubKey.isNotBlank() && existingPub != req.fromPubKey) {
+                                pendingRequests.removeAll { it.fromId == req.fromId }
+                                saveState(context, friends, messagesByFriend, pendingRequests)
+                                return@FriendsTab
+                            }
                             pendingRequests.removeAll { it.fromId == req.fromId }
                             if (req.fromPubKey.isNotBlank()) {
                                 peerPubKeys[req.fromId] = req.fromPubKey
@@ -1220,10 +1172,6 @@ private fun KageRelayApp() {
                             notifPreviewEnabled = enabled
                             prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
                         },
-                        onRegenerateId = {
-                            myInviteCode = regenerateSelfId(context)
-                            copiedNotice = false
-                        },
                         onCopyId = {
                             val cm = context.getSystemService(ClipboardManager::class.java)
                             cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
@@ -1252,7 +1200,7 @@ private fun KageRelayApp() {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "自分の招待コード（自動生成・保存）",
+                    text = "自分の招待コード（初回固定・再生成不可）",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -1272,37 +1220,20 @@ private fun KageRelayApp() {
                             color = TextPrimary,
                             fontWeight = FontWeight.Bold
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    val cm = context.getSystemService(ClipboardManager::class.java)
-                                    cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
-                                    copiedNotice = true
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = AccentTeal,
-                                    contentColor = BgDark
-                                )
-                            ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (copiedNotice) "コピー済み" else "コピー")
-                            }
-                            Button(
-                                onClick = {
-                                    myInviteCode = regenerateSelfId(context)
-                                    copiedNotice = false
-                                    statusMsg = "新しいIDを生成して保存しました"
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = BubblePeer,
-                                    contentColor = TextPrimary
-                                )
-                            ) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("ID生成")
-                            }
+                        Button(
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
+                                copiedNotice = true
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AccentTeal,
+                                contentColor = BgDark
+                            )
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (copiedNotice) "コピー済み" else "コピー")
                         }
                     }
                 }
@@ -1581,10 +1512,9 @@ private fun SettingsTab(
     notifPreviewEnabled: Boolean,
     onToggleSavePhotos: (Boolean) -> Unit,
     onToggleNotifPreview: (Boolean) -> Unit,
-    onRegenerateId: () -> Unit,
     onCopyId: () -> Unit
 ) {
-    var regeneratedNotice by remember { mutableStateOf(false) }
+    var copiedNotice by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1597,35 +1527,20 @@ private fun SettingsTab(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("自分の端末ID（自動生成・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                Text("自分の端末ID（初回固定・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
                 Text(selfId, style = MaterialTheme.typography.bodyMedium, color = AccentTeal)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
-                            onRegenerateId()
-                            regeneratedNotice = true
+                            onCopyId()
+                            copiedNotice = true
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = BubbleMine, contentColor = TextPrimary)
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("ID生成")
-                    }
-                    Button(
-                        onClick = onCopyId,
                         colors = ButtonDefaults.buttonColors(containerColor = BubblePeer, contentColor = TextPrimary)
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("コピー")
+                        Text(if (copiedNotice) "コピー済み" else "コピー")
                     }
-                }
-                if (regeneratedNotice) {
-                    Text(
-                        text = "新しいIDを保存しました（8a/6a で別IDにして相互登録してください）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
                 }
             }
             HorizontalDivider(color = Color(0xFF1F2730))
@@ -1641,7 +1556,7 @@ private fun SettingsTab(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("受信写真を端末に保存", color = TextPrimary, fontWeight = FontWeight.Medium)
                     Text(
-                        text = if (savePhotosEnabled) "ON（Pictures/KageRelay に保存）" else "OFF（アプリ内表示のみ）",
+                        text = if (savePhotosEnabled) "ON（Pictures/PRIMA に保存）" else "OFF（アプリ内表示のみ）",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextMuted
                     )
