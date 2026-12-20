@@ -29,16 +29,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -63,8 +57,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubble
@@ -97,7 +89,6 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -109,7 +100,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -181,11 +171,9 @@ private data class PendingRequest(
 )
 
 private data class ChatMessage(
-    val msgId: String,
     val text: String,
     val isMine: Boolean,
     val time: String,
-    val expiresAt: Long = 0L,
     val imageB64: String? = null
 )
 
@@ -211,14 +199,10 @@ private const val KEY_SELF_EC_PUB = "self_ec_pub_v1"
 private const val KEY_PEER_PUBKEYS = "peer_ec_pubkeys_v1"
 private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
 private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
-private const val KEY_DISAPPEARING_ENABLED = "pref_disappearing_enabled_v1"
-private const val KEY_DISAPPEARING_TTL_HOURS = "pref_disappearing_ttl_hours_v1"
 private const val KEY_SEEN_MSG_IDS = "seen_msg_ids_v1"
-private const val KEY_MSG_DEK_META = "msg_dek_meta_v1"
 
 private const val MAX_SEEN_MSG_IDS = 200
 private const val MAX_CLOCK_SKEW_MS = 5 * 60 * 1000L
-private const val DEFAULT_TTL_HOURS = 24
 
 private val networkExecutor = Executors.newSingleThreadExecutor()
 private val mainHandler = Handler(Looper.getMainLooper())
@@ -227,47 +211,6 @@ private fun generateMsgId(): String {
     val bytes = ByteArray(8)
     SecureRandom().nextBytes(bytes)
     return bytes.joinToString("") { "%02x".format(it) }
-}
-
-private fun computeExpiresAt(enabled: Boolean, ttlHours: Int, nowMs: Long = System.currentTimeMillis()): Long {
-    if (!enabled || ttlHours <= 0) return 0L
-    return nowMs + ttlHours.toLong() * 60L * 60L * 1000L
-}
-
-private fun ttlLabel(hours: Int): String = when (hours) {
-    24 -> "24時間"
-    168 -> "7日"
-    else -> "オフ"
-}
-
-private fun registerMessageDek(context: Context, msgId: String, expiresAt: Long) {
-    if (msgId.isBlank() || expiresAt <= 0L) return
-    val map = loadStringMap(context, KEY_MSG_DEK_META)
-    val dekBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
-    val entry = JSONObject().apply {
-        put("exp", expiresAt)
-        put("dek", Base64.encodeToString(dekBytes, Base64.NO_WRAP))
-    }
-    map[msgId] = entry.toString()
-    saveStringMap(context, KEY_MSG_DEK_META, map)
-}
-
-private fun revokeExpiredMessageDeks(context: Context, nowMs: Long = System.currentTimeMillis()): Set<String> {
-    val map = loadStringMap(context, KEY_MSG_DEK_META)
-    val expiredIds = mutableSetOf<String>()
-    val iterator = map.entries.iterator()
-    while (iterator.hasNext()) {
-        val (msgId, raw) = iterator.next()
-        val exp = try { JSONObject(raw).optLong("exp", 0L) } catch (_: Exception) { 0L }
-        if (exp > 0L && nowMs >= exp) {
-            expiredIds.add(msgId)
-            iterator.remove()
-        }
-    }
-    if (expiredIds.isNotEmpty()) {
-        saveStringMap(context, KEY_MSG_DEK_META, map)
-    }
-    return expiredIds
 }
 
 private fun buildPacketAad(fromId: String, type: String, msgId: String, ts: Long): ByteArray =
@@ -761,30 +704,6 @@ private fun pollRelayPackets(boxId: String, onMessages: (List<String>) -> Unit) 
     }
 }
 
-private fun purgeExpiredMessages(
-    context: Context,
-    messagesByFriend: MutableMap<String, MutableList<ChatMessage>>,
-    nowMs: Long = System.currentTimeMillis()
-): Boolean {
-    val expiredDekIds = revokeExpiredMessageDeks(context, nowMs)
-    var changed = false
-    messagesByFriend.values.forEach { list ->
-        val before = list.size
-        val it = list.iterator()
-        while (it.hasNext()) {
-            val msg = it.next()
-            val expired = (msg.expiresAt > 0L && nowMs >= msg.expiresAt) ||
-                (msg.msgId.isNotBlank() && expiredDekIds.contains(msg.msgId))
-            if (expired) {
-                it.remove()
-                changed = true
-            }
-        }
-        if (before != list.size) changed = true
-    }
-    return changed
-}
-
 private fun saveState(
     context: Context,
     friends: List<FriendItem>,
@@ -819,11 +738,9 @@ private fun saveState(
                 put(friendId, JSONArray().apply {
                     list.forEach { m ->
                         put(JSONObject().apply {
-                            put("msgId", m.msgId)
                             put("text", m.text)
                             put("isMine", m.isMine)
                             put("time", m.time)
-                            put("expiresAt", m.expiresAt)
                             if (!m.imageB64.isNullOrBlank()) put("img", m.imageB64)
                         })
                     }
@@ -847,8 +764,6 @@ private fun loadState(context: Context): LoadedState? {
     val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .getString(KEY_STATE_JSON, null) ?: return null
     return try {
-        val nowMs = System.currentTimeMillis()
-        val expiredDekIds = revokeExpiredMessageDeks(context, nowMs)
         val root = JSONObject(raw)
         val friendsArr = root.optJSONArray("friends") ?: return null
         val friends = (0 until friendsArr.length()).map { i ->
@@ -882,26 +797,15 @@ private fun loadState(context: Context): LoadedState? {
         while (keys.hasNext()) {
             val k = keys.next()
             val arr = msgsObj.optJSONArray(k) ?: continue
-            val validList = mutableListOf<ChatMessage>()
-            for (i in 0 until arr.length()) {
+            messagesByFriend[k] = (0 until arr.length()).map { i ->
                 val m = arr.getJSONObject(i)
-                val msgId = m.optString("msgId", "")
-                val expiresAt = m.optLong("expiresAt", 0L)
-                val expired = (expiresAt > 0L && nowMs >= expiresAt) ||
-                    (msgId.isNotBlank() && expiredDekIds.contains(msgId))
-                if (expired) continue
-                validList.add(
-                    ChatMessage(
-                        msgId = msgId,
-                        text = m.getString("text"),
-                        isMine = m.optBoolean("isMine", true),
-                        time = m.optString("time", ""),
-                        expiresAt = expiresAt,
-                        imageB64 = m.optString("img", "").ifBlank { null }
-                    )
+                ChatMessage(
+                    text = m.getString("text"),
+                    isMine = m.optBoolean("isMine", true),
+                    time = m.optString("time", ""),
+                    imageB64 = m.optString("img", "").ifBlank { null }
                 )
             }
-            messagesByFriend[k] = validList
         }
         LoadedState(friends, messagesByFriend, pending)
     } catch (_: Exception) {
@@ -980,14 +884,6 @@ private fun PrimaApp(
 
     var savePhotosEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_SAVE_PHOTOS, false)) }
     var notifPreviewEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_NOTIF_PREVIEW, true)) }
-    var disappearingEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_DISAPPEARING_ENABLED, true)) }
-    var disappearingTtlHours by remember {
-        mutableIntStateOf(
-            prefs.getInt(KEY_DISAPPEARING_TTL_HOURS, DEFAULT_TTL_HOURS).let {
-                if (it == 24 || it == 168 || it == 0) it else DEFAULT_TTL_HOURS
-            }
-        )
-    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -1010,7 +906,6 @@ private fun PrimaApp(
     val loaded = remember { loadState(context) }
 
     var currentTab by remember { mutableStateOf(MainTab.TALKS) }
-    var inSettingsSubScreen by remember { mutableStateOf(false) }
     var activeChatFriendId by remember { mutableStateOf<String?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
     var showQrDialog by remember { mutableStateOf(false) }
@@ -1035,19 +930,13 @@ private fun PrimaApp(
 
     fun appendIncomingMessage(
         fromId: String,
-        msgId: String,
         text: String,
         previewLabel: String,
         imageB64: String? = null
     ) {
-        val nowMs = System.currentTimeMillis()
-        val expiresAt = computeExpiresAt(disappearingEnabled, disappearingTtlHours, nowMs)
-        if (expiresAt > 0L && msgId.isNotBlank()) {
-            registerMessageDek(context, msgId, expiresAt)
-        }
         val timeStr = nowTimeString()
         messagesByFriend.getOrPut(fromId) { mutableListOf() }
-            .add(ChatMessage(msgId, text, false, timeStr, expiresAt = expiresAt, imageB64 = imageB64))
+            .add(ChatMessage(text, false, timeStr, imageB64 = imageB64))
         messagesVersion += 1
         val idx = friends.indexOfFirst { it.id == fromId }
         val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
@@ -1062,20 +951,14 @@ private fun PrimaApp(
 
     fun appendOutgoingMessage(
         friendId: String,
-        msgId: String,
         text: String,
         previewLabel: String,
         packet: JSONObject,
         imageB64: String? = null
     ) {
-        val nowMs = System.currentTimeMillis()
-        val expiresAt = computeExpiresAt(disappearingEnabled, disappearingTtlHours, nowMs)
-        if (expiresAt > 0L && msgId.isNotBlank()) {
-            registerMessageDek(context, msgId, expiresAt)
-        }
         val timeStr = nowTimeString()
         messagesByFriend.getOrPut(friendId) { mutableListOf() }
-            .add(ChatMessage(msgId, text, true, timeStr, expiresAt = expiresAt, imageB64 = imageB64))
+            .add(ChatMessage(text, true, timeStr, imageB64 = imageB64))
         messagesVersion += 1
         val idx = friends.indexOfFirst { it.id == friendId }
         if (idx >= 0) {
@@ -1093,12 +976,10 @@ private fun PrimaApp(
             if (parsed.id == myInviteCode) {
                 snackbarHostState.showSnackbar("自分のQRコードは追加できません")
             } else {
-                inSettingsSubScreen = false
                 currentTab = MainTab.FRIENDS
                 scannedCandidate = parsed
             }
         } else {
-            inSettingsSubScreen = false
             currentTab = MainTab.FRIENDS
             showAddSheet = true
             snackbarHostState.showSnackbar("共有内容を確認してください")
@@ -1107,11 +988,6 @@ private fun PrimaApp(
 
     LaunchedEffect(myInviteCode) {
         while (true) {
-            val purged = purgeExpiredMessages(context, messagesByFriend)
-            if (purged) {
-                messagesVersion += 1
-                saveState(context, friends, messagesByFriend, pendingRequests)
-            }
             pollRelayPackets(myInviteCode) { rawBodies ->
                 var changed = false
                 rawBodies.forEach { raw ->
@@ -1165,13 +1041,12 @@ private fun PrimaApp(
                                 val label = if (saved) "写真（保存済み）" else "写真（保存なし）"
                                 appendIncomingMessage(
                                     fromId = fromId,
-                                    msgId = msgId,
                                     text = label,
                                     previewLabel = "[写真]",
                                     imageB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
                                 )
                             } else {
-                                appendIncomingMessage(fromId, msgId, "[写真復号不可：鍵または認証データ不一致]", "[写真]")
+                                appendIncomingMessage(fromId, "[写真復号不可：鍵または認証データ不一致]", "[写真]")
                             }
                             changed = true
                         }
@@ -1193,9 +1068,9 @@ private fun PrimaApp(
                             }
                             if (text != null) {
                                 if (!markMsgIdSeenIfNew(context, seenMsgIds, msgId)) return@forEach
-                                appendIncomingMessage(fromId, msgId, text, text)
+                                appendIncomingMessage(fromId, text, text)
                             } else {
-                                appendIncomingMessage(fromId, msgId, "[復号失敗：鍵または認証データ不一致]", "[復号失敗]")
+                                appendIncomingMessage(fromId, "[復号失敗：鍵または認証データ不一致]", "[復号失敗]")
                             }
                             changed = true
                         }
@@ -1239,7 +1114,6 @@ private fun PrimaApp(
             val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes, aad) ?: return@rememberLauncherForActivityResult
             appendOutgoingMessage(
                 friendId = activeFriend.id,
-                msgId = msgId,
                 text = "写真（保存なし）",
                 previewLabel = "[写真]",
                 imageB64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP),
@@ -1276,7 +1150,6 @@ private fun PrimaApp(
                 val enc = encryptForPeer(myPrivateKey, peerPub, trimmed, aad) ?: return@ChatRoomScreen
                 appendOutgoingMessage(
                     friendId = activeFriend.id,
-                    msgId = msgId,
                     text = trimmed,
                     previewLabel = trimmed,
                     packet = JSONObject().apply {
@@ -1291,12 +1164,6 @@ private fun PrimaApp(
             }
         )
     } else {
-        if (currentTab == MainTab.SETTINGS && inSettingsSubScreen) {
-            BackHandler { inSettingsSubScreen = false }
-        }
-
-        val isSubSettings = currentTab == MainTab.SETTINGS && inSettingsSubScreen
-
         Scaffold(
             containerColor = BgDark,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -1311,7 +1178,7 @@ private fun PrimaApp(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = if (isSubSettings) "メッセージ・通知設定" else currentTab.label,
+                            text = currentTab.label,
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = TextPrimary
@@ -1328,58 +1195,10 @@ private fun PrimaApp(
                 Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
                     Column {
                         HorizontalDivider(color = Color(0xFF2B343F), thickness = 1.dp)
-                        AnimatedContent(
-                            targetState = isSubSettings,
-                            transitionSpec = {
-                                if (targetState) {
-                                    slideInHorizontally(tween(220)) { it } togetherWith slideOutHorizontally(tween(220)) { -it }
-                                } else {
-                                    slideInHorizontally(tween(220)) { -it } togetherWith slideOutHorizontally(tween(220)) { it }
-                                }
-                            },
-                            label = "bottomBarTransition"
-                        ) { subMode ->
-                            if (subMode) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(60.dp)
-                                        .padding(horizontal = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    IconButton(onClick = { inSettingsSubScreen = false }) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
-                                            contentDescription = "設定へ戻る",
-                                            tint = AccentTeal,
-                                            modifier = Modifier.size(30.dp)
-                                        )
-                                    }
-                                    Spacer(Modifier.weight(1f))
-                                    Text(
-                                        text = "右スワイプで戻る",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = TextMuted
-                                    )
-                                }
-                            } else {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().height(60.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    TabItem(Modifier.weight(1f), "友達", currentTab == MainTab.FRIENDS, { Icon(Icons.Default.People, null, tint = it) }) {
-                                        inSettingsSubScreen = false
-                                        currentTab = MainTab.FRIENDS
-                                    }
-                                    TabItem(Modifier.weight(1f), "トークルーム", currentTab == MainTab.TALKS, { Icon(Icons.Default.ChatBubble, null, tint = it) }) {
-                                        inSettingsSubScreen = false
-                                        currentTab = MainTab.TALKS
-                                    }
-                                    TabItem(Modifier.weight(1f), "設定", currentTab == MainTab.SETTINGS, { Icon(Icons.Default.Settings, null, tint = it) }) {
-                                        currentTab = MainTab.SETTINGS
-                                    }
-                                }
-                            }
+                        Row(modifier = Modifier.fillMaxWidth().height(60.dp), verticalAlignment = Alignment.CenterVertically) {
+                            TabItem(Modifier.weight(1f), "友達", currentTab == MainTab.FRIENDS, { Icon(Icons.Default.People, null, tint = it) }) { currentTab = MainTab.FRIENDS }
+                            TabItem(Modifier.weight(1f), "トークルーム", currentTab == MainTab.TALKS, { Icon(Icons.Default.ChatBubble, null, tint = it) }) { currentTab = MainTab.TALKS }
+                            TabItem(Modifier.weight(1f), "設定", currentTab == MainTab.SETTINGS, { Icon(Icons.Default.Settings, null, tint = it) }) { currentTab = MainTab.SETTINGS }
                         }
                     }
                 }
@@ -1432,86 +1251,25 @@ private fun PrimaApp(
                         onOpenChat = openChat
                     )
                     MainTab.TALKS -> TalksTab(friends = friends, onOpenChat = openChat)
-                    MainTab.SETTINGS -> {
-                        var dragDeltaX by remember { mutableFloatStateOf(0f) }
-                        AnimatedContent(
-                            targetState = inSettingsSubScreen,
-                            transitionSpec = {
-                                if (targetState) {
-                                    slideInHorizontally(tween(220)) { it } togetherWith slideOutHorizontally(tween(220)) { -it }
-                                } else {
-                                    slideInHorizontally(tween(220)) { -it } togetherWith slideOutHorizontally(tween(220)) { it }
-                                }
-                            },
-                            label = "settingsScreenTransition"
-                        ) { subScreen ->
-                            if (subScreen) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .pointerInput(Unit) {
-                                            detectHorizontalDragGestures(
-                                                onDragStart = { dragDeltaX = 0f },
-                                                onDragCancel = { dragDeltaX = 0f },
-                                                onDragEnd = {
-                                                    if (dragDeltaX > 110f) {
-                                                        inSettingsSubScreen = false
-                                                    }
-                                                    dragDeltaX = 0f
-                                                },
-                                                onHorizontalDrag = { _, dragAmount ->
-                                                    if (dragAmount > 0f) dragDeltaX += dragAmount
-                                                }
-                                            )
-                                        }
-                                ) {
-                                    MessageNotifSettingsScreen(
-                                        savePhotosEnabled = savePhotosEnabled,
-                                        notifPreviewEnabled = notifPreviewEnabled,
-                                        disappearingEnabled = disappearingEnabled,
-                                        disappearingTtlHours = disappearingTtlHours,
-                                        onToggleSavePhotos = { enabled ->
-                                            savePhotosEnabled = enabled
-                                            prefs.edit().putBoolean(KEY_SAVE_PHOTOS, enabled).apply()
-                                        },
-                                        onToggleNotifPreview = { enabled ->
-                                            notifPreviewEnabled = enabled
-                                            prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
-                                        },
-                                        onToggleDisappearing = { enabled ->
-                                            disappearingEnabled = enabled
-                                            val nextHours = if (enabled && disappearingTtlHours == 0) DEFAULT_TTL_HOURS else disappearingTtlHours
-                                            disappearingTtlHours = nextHours
-                                            prefs.edit()
-                                                .putBoolean(KEY_DISAPPEARING_ENABLED, enabled)
-                                                .putInt(KEY_DISAPPEARING_TTL_HOURS, nextHours)
-                                                .apply()
-                                        },
-                                        onSelectDisappearingTtl = { hours ->
-                                            disappearingTtlHours = hours
-                                            val enabled = hours > 0
-                                            disappearingEnabled = enabled
-                                            prefs.edit()
-                                                .putInt(KEY_DISAPPEARING_TTL_HOURS, hours)
-                                                .putBoolean(KEY_DISAPPEARING_ENABLED, enabled)
-                                                .apply()
-                                        }
-                                    )
-                                }
-                            } else {
-                                SettingsRootTab(
-                                    selfId = myInviteCode,
-                                    verifiedFriendCount = friends.count { it.verifiedQr },
-                                    onOpenMessageNotifSettings = { inSettingsSubScreen = true },
-                                    onCopyId = {
-                                        context.getSystemService(ClipboardManager::class.java)
-                                            ?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
-                                    },
-                                    onShowQr = { showQrDialog = true }
-                                )
-                            }
-                        }
-                    }
+                    MainTab.SETTINGS -> SettingsTab(
+                        selfId = myInviteCode,
+                        verifiedFriendCount = friends.count { it.verifiedQr },
+                        savePhotosEnabled = savePhotosEnabled,
+                        notifPreviewEnabled = notifPreviewEnabled,
+                        onToggleSavePhotos = { enabled ->
+                            savePhotosEnabled = enabled
+                            prefs.edit().putBoolean(KEY_SAVE_PHOTOS, enabled).apply()
+                        },
+                        onToggleNotifPreview = { enabled ->
+                            notifPreviewEnabled = enabled
+                            prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
+                        },
+                        onCopyId = {
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
+                        },
+                        onShowQr = { showQrDialog = true }
+                    )
                 }
             }
         }
@@ -1829,27 +1587,19 @@ private fun TalksTab(friends: List<FriendItem>, onOpenChat: (FriendItem) -> Unit
 }
 
 @Composable
-private fun SettingsRootTab(
+private fun SettingsTab(
     selfId: String,
     verifiedFriendCount: Int,
-    onOpenMessageNotifSettings: () -> Unit,
+    savePhotosEnabled: Boolean,
+    notifPreviewEnabled: Boolean,
+    onToggleSavePhotos: (Boolean) -> Unit,
+    onToggleNotifPreview: (Boolean) -> Unit,
     onCopyId: () -> Unit,
     onShowQr: () -> Unit
 ) {
     var copiedNotice by remember { mutableStateOf(false) }
 
     LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp)) {
-        item {
-            Text(
-                text = "E2EE (secp256r1 / AES-GCM) ・ 既読なし ・ リレー非保存",
-                style = MaterialTheme.typography.labelSmall,
-                color = AccentTeal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
-            )
-            HorizontalDivider(color = Color(0xFF1F2730))
-        }
         item {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("自分の端末ID（初回固定・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
@@ -1873,81 +1623,6 @@ private fun SettingsRootTab(
             HorizontalDivider(color = Color(0xFF1F2730))
         }
         item {
-            Surface(
-                color = SurfaceDark,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                    .clickable(onClick = onOpenMessageNotifSettings)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("メッセージ・通知設定", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(2.dp))
-                        Text("消えるメッセージ・写真保存・通知プレビュー", style = MaterialTheme.typography.bodySmall, color = TextMuted)
-                    }
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = TextMuted
-                    )
-                }
-            }
-            HorizontalDivider(color = Color(0xFF1F2730))
-        }
-        item {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
-                Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(2.dp))
-                Text("リレー通信: $RELAY_BASE_URL（E2EE・写真・通知対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
-            }
-            HorizontalDivider(color = Color(0xFF1F2730))
-        }
-    }
-}
-
-@Composable
-private fun MessageNotifSettingsScreen(
-    savePhotosEnabled: Boolean,
-    notifPreviewEnabled: Boolean,
-    disappearingEnabled: Boolean,
-    disappearingTtlHours: Int,
-    onToggleSavePhotos: (Boolean) -> Unit,
-    onToggleNotifPreview: (Boolean) -> Unit,
-    onToggleDisappearing: (Boolean) -> Unit,
-    onSelectDisappearingTtl: (Int) -> Unit
-) {
-    var showTtlDialog by remember { mutableStateOf(false) }
-
-    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp)) {
-        item {
-            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("消えるメッセージ（鍵破棄）", color = TextPrimary, fontWeight = FontWeight.Medium)
-                    Text(
-                        text = if (disappearingEnabled && disappearingTtlHours > 0) "ON（${ttlLabel(disappearingTtlHours)}でDEK破棄・削除）" else "OFF（期限なし）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
-                }
-                Switch(checked = disappearingEnabled && disappearingTtlHours > 0, onCheckedChange = onToggleDisappearing)
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().clickable { showTtlDialog = true }.padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("次の期間が経ったら破棄", color = TextPrimary, style = MaterialTheme.typography.bodyMedium)
-                Text(ttlLabel(if (disappearingEnabled) disappearingTtlHours else 0), color = AccentTeal, fontWeight = FontWeight.SemiBold)
-            }
-            HorizontalDivider(color = Color(0xFF1F2730))
-        }
-        item {
             Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("受信写真を端末に保存", color = TextPrimary, fontWeight = FontWeight.Medium)
@@ -1967,33 +1642,14 @@ private fun MessageNotifSettingsScreen(
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
-    }
-
-    if (showTtlDialog) {
-        val options = listOf(24, 168, 0)
-        AlertDialog(
-            onDismissRequest = { showTtlDialog = false },
-            containerColor = SurfaceDark,
-            title = { Text("消えるメッセージの期間", color = TextPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    options.forEach { hours ->
-                        TextButton(
-                            onClick = {
-                                onSelectDisappearingTtl(hours)
-                                showTtlDialog = false
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(ttlLabel(hours), color = if (hours == disappearingTtlHours) AccentTeal else TextPrimary)
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showTtlDialog = false }) { Text("閉じる", color = TextMuted) }
+        item {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+                Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(2.dp))
+                Text("リレー通信: $RELAY_BASE_URL（E2EE・写真・通知対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
             }
-        )
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
     }
 }
 
@@ -2070,7 +1726,7 @@ private fun ChatRoomScreen(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(messages, key = { "${it.msgId}-${it.time}-${it.isMine}" }) { msg ->
+            items(messages) { msg ->
                 val bitmap = remember(msg.imageB64) { decodeBitmapBase64(msg.imageB64) }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start) {
                     Surface(
