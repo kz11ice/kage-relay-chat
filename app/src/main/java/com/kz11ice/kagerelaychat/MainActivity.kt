@@ -171,9 +171,11 @@ private data class PendingRequest(
 )
 
 private data class ChatMessage(
+    val msgId: String,
     val text: String,
     val isMine: Boolean,
     val time: String,
+    val expiresAt: Long = 0L,
     val imageB64: String? = null
 )
 
@@ -199,10 +201,14 @@ private const val KEY_SELF_EC_PUB = "self_ec_pub_v1"
 private const val KEY_PEER_PUBKEYS = "peer_ec_pubkeys_v1"
 private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
 private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
+private const val KEY_DISAPPEARING_ENABLED = "pref_disappearing_enabled_v1"
+private const val KEY_DISAPPEARING_TTL_HOURS = "pref_disappearing_ttl_hours_v1"
 private const val KEY_SEEN_MSG_IDS = "seen_msg_ids_v1"
+private const val KEY_MSG_DEK_META = "msg_dek_meta_v1"
 
 private const val MAX_SEEN_MSG_IDS = 200
 private const val MAX_CLOCK_SKEW_MS = 5 * 60 * 1000L
+private const val DEFAULT_TTL_HOURS = 24
 
 private val networkExecutor = Executors.newSingleThreadExecutor()
 private val mainHandler = Handler(Looper.getMainLooper())
@@ -211,6 +217,47 @@ private fun generateMsgId(): String {
     val bytes = ByteArray(8)
     SecureRandom().nextBytes(bytes)
     return bytes.joinToString("") { "%02x".format(it) }
+}
+
+private fun computeExpiresAt(enabled: Boolean, ttlHours: Int, nowMs: Long = System.currentTimeMillis()): Long {
+    if (!enabled || ttlHours <= 0) return 0L
+    return nowMs + ttlHours.toLong() * 60L * 60L * 1000L
+}
+
+private fun ttlLabel(hours: Int): String = when (hours) {
+    24 -> "24時間"
+    168 -> "7日"
+    else -> "オフ"
+}
+
+private fun registerMessageDek(context: Context, msgId: String, expiresAt: Long) {
+    if (msgId.isBlank() || expiresAt <= 0L) return
+    val map = loadStringMap(context, KEY_MSG_DEK_META)
+    val dekBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+    val entry = JSONObject().apply {
+        put("exp", expiresAt)
+        put("dek", Base64.encodeToString(dekBytes, Base64.NO_WRAP))
+    }
+    map[msgId] = entry.toString()
+    saveStringMap(context, KEY_MSG_DEK_META, map)
+}
+
+private fun revokeExpiredMessageDeks(context: Context, nowMs: Long = System.currentTimeMillis()): Set<String> {
+    val map = loadStringMap(context, KEY_MSG_DEK_META)
+    val expiredIds = mutableSetOf<String>()
+    val iterator = map.entries.iterator()
+    while (iterator.hasNext()) {
+        val (msgId, raw) = iterator.next()
+        val exp = try { JSONObject(raw).optLong("exp", 0L) } catch (_: Exception) { 0L }
+        if (exp > 0L && nowMs >= exp) {
+            expiredIds.add(msgId)
+            iterator.remove()
+        }
+    }
+    if (expiredIds.isNotEmpty()) {
+        saveStringMap(context, KEY_MSG_DEK_META, map)
+    }
+    return expiredIds
 }
 
 private fun buildPacketAad(fromId: String, type: String, msgId: String, ts: Long): ByteArray =
@@ -704,6 +751,30 @@ private fun pollRelayPackets(boxId: String, onMessages: (List<String>) -> Unit) 
     }
 }
 
+private fun purgeExpiredMessages(
+    context: Context,
+    messagesByFriend: MutableMap<String, MutableList<ChatMessage>>,
+    nowMs: Long = System.currentTimeMillis()
+): Boolean {
+    val expiredDekIds = revokeExpiredMessageDeks(context, nowMs)
+    var changed = false
+    messagesByFriend.values.forEach { list ->
+        val before = list.size
+        val it = list.iterator()
+        while (it.hasNext()) {
+            val msg = it.next()
+            val expired = (msg.expiresAt > 0L && nowMs >= msg.expiresAt) ||
+                (msg.msgId.isNotBlank() && expiredDekIds.contains(msg.msgId))
+            if (expired) {
+                it.remove()
+                changed = true
+            }
+        }
+        if (before != list.size) changed = true
+    }
+    return changed
+}
+
 private fun saveState(
     context: Context,
     friends: List<FriendItem>,
@@ -738,9 +809,11 @@ private fun saveState(
                 put(friendId, JSONArray().apply {
                     list.forEach { m ->
                         put(JSONObject().apply {
+                            put("msgId", m.msgId)
                             put("text", m.text)
                             put("isMine", m.isMine)
                             put("time", m.time)
+                            put("expiresAt", m.expiresAt)
                             if (!m.imageB64.isNullOrBlank()) put("img", m.imageB64)
                         })
                     }
@@ -764,6 +837,8 @@ private fun loadState(context: Context): LoadedState? {
     val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .getString(KEY_STATE_JSON, null) ?: return null
     return try {
+        val nowMs = System.currentTimeMillis()
+        val expiredDekIds = revokeExpiredMessageDeks(context, nowMs)
         val root = JSONObject(raw)
         val friendsArr = root.optJSONArray("friends") ?: return null
         val friends = (0 until friendsArr.length()).map { i ->
@@ -797,15 +872,26 @@ private fun loadState(context: Context): LoadedState? {
         while (keys.hasNext()) {
             val k = keys.next()
             val arr = msgsObj.optJSONArray(k) ?: continue
-            messagesByFriend[k] = (0 until arr.length()).map { i ->
+            val validList = mutableListOf<ChatMessage>()
+            for (i in 0 until arr.length()) {
                 val m = arr.getJSONObject(i)
-                ChatMessage(
-                    text = m.getString("text"),
-                    isMine = m.optBoolean("isMine", true),
-                    time = m.optString("time", ""),
-                    imageB64 = m.optString("img", "").ifBlank { null }
+                val msgId = m.optString("msgId", "")
+                val expiresAt = m.optLong("expiresAt", 0L)
+                val expired = (expiresAt > 0L && nowMs >= expiresAt) ||
+                    (msgId.isNotBlank() && expiredDekIds.contains(msgId))
+                if (expired) continue
+                validList.add(
+                    ChatMessage(
+                        msgId = msgId,
+                        text = m.getString("text"),
+                        isMine = m.optBoolean("isMine", true),
+                        time = m.optString("time", ""),
+                        expiresAt = expiresAt,
+                        imageB64 = m.optString("img", "").ifBlank { null }
+                    )
                 )
             }
+            messagesByFriend[k] = validList
         }
         LoadedState(friends, messagesByFriend, pending)
     } catch (_: Exception) {
@@ -884,6 +970,14 @@ private fun PrimaApp(
 
     var savePhotosEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_SAVE_PHOTOS, false)) }
     var notifPreviewEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_NOTIF_PREVIEW, true)) }
+    var disappearingEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_DISAPPEARING_ENABLED, true)) }
+    var disappearingTtlHours by remember {
+        mutableIntStateOf(
+            prefs.getInt(KEY_DISAPPEARING_TTL_HOURS, DEFAULT_TTL_HOURS).let {
+                if (it == 24 || it == 168 || it == 0) it else DEFAULT_TTL_HOURS
+            }
+        )
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -930,13 +1024,19 @@ private fun PrimaApp(
 
     fun appendIncomingMessage(
         fromId: String,
+        msgId: String,
         text: String,
         previewLabel: String,
         imageB64: String? = null
     ) {
+        val nowMs = System.currentTimeMillis()
+        val expiresAt = computeExpiresAt(disappearingEnabled, disappearingTtlHours, nowMs)
+        if (expiresAt > 0L && msgId.isNotBlank()) {
+            registerMessageDek(context, msgId, expiresAt)
+        }
         val timeStr = nowTimeString()
         messagesByFriend.getOrPut(fromId) { mutableListOf() }
-            .add(ChatMessage(text, false, timeStr, imageB64 = imageB64))
+            .add(ChatMessage(msgId, text, false, timeStr, expiresAt = expiresAt, imageB64 = imageB64))
         messagesVersion += 1
         val idx = friends.indexOfFirst { it.id == fromId }
         val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
@@ -951,14 +1051,20 @@ private fun PrimaApp(
 
     fun appendOutgoingMessage(
         friendId: String,
+        msgId: String,
         text: String,
         previewLabel: String,
         packet: JSONObject,
         imageB64: String? = null
     ) {
+        val nowMs = System.currentTimeMillis()
+        val expiresAt = computeExpiresAt(disappearingEnabled, disappearingTtlHours, nowMs)
+        if (expiresAt > 0L && msgId.isNotBlank()) {
+            registerMessageDek(context, msgId, expiresAt)
+        }
         val timeStr = nowTimeString()
         messagesByFriend.getOrPut(friendId) { mutableListOf() }
-            .add(ChatMessage(text, true, timeStr, imageB64 = imageB64))
+            .add(ChatMessage(msgId, text, true, timeStr, expiresAt = expiresAt, imageB64 = imageB64))
         messagesVersion += 1
         val idx = friends.indexOfFirst { it.id == friendId }
         if (idx >= 0) {
@@ -988,6 +1094,11 @@ private fun PrimaApp(
 
     LaunchedEffect(myInviteCode) {
         while (true) {
+            val purged = purgeExpiredMessages(context, messagesByFriend)
+            if (purged) {
+                messagesVersion += 1
+                saveState(context, friends, messagesByFriend, pendingRequests)
+            }
             pollRelayPackets(myInviteCode) { rawBodies ->
                 var changed = false
                 rawBodies.forEach { raw ->
@@ -1041,12 +1152,13 @@ private fun PrimaApp(
                                 val label = if (saved) "写真（保存済み）" else "写真（保存なし）"
                                 appendIncomingMessage(
                                     fromId = fromId,
+                                    msgId = msgId,
                                     text = label,
                                     previewLabel = "[写真]",
                                     imageB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
                                 )
                             } else {
-                                appendIncomingMessage(fromId, "[写真復号不可：鍵または認証データ不一致]", "[写真]")
+                                appendIncomingMessage(fromId, msgId, "[写真復号不可：鍵または認証データ不一致]", "[写真]")
                             }
                             changed = true
                         }
@@ -1068,9 +1180,9 @@ private fun PrimaApp(
                             }
                             if (text != null) {
                                 if (!markMsgIdSeenIfNew(context, seenMsgIds, msgId)) return@forEach
-                                appendIncomingMessage(fromId, text, text)
+                                appendIncomingMessage(fromId, msgId, text, text)
                             } else {
-                                appendIncomingMessage(fromId, "[復号失敗：鍵または認証データ不一致]", "[復号失敗]")
+                                appendIncomingMessage(fromId, msgId, "[復号失敗：鍵または認証データ不一致]", "[復号失敗]")
                             }
                             changed = true
                         }
@@ -1114,6 +1226,7 @@ private fun PrimaApp(
             val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes, aad) ?: return@rememberLauncherForActivityResult
             appendOutgoingMessage(
                 friendId = activeFriend.id,
+                msgId = msgId,
                 text = "写真（保存なし）",
                 previewLabel = "[写真]",
                 imageB64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP),
@@ -1150,6 +1263,7 @@ private fun PrimaApp(
                 val enc = encryptForPeer(myPrivateKey, peerPub, trimmed, aad) ?: return@ChatRoomScreen
                 appendOutgoingMessage(
                     friendId = activeFriend.id,
+                    msgId = msgId,
                     text = trimmed,
                     previewLabel = trimmed,
                     packet = JSONObject().apply {
@@ -1256,6 +1370,8 @@ private fun PrimaApp(
                         verifiedFriendCount = friends.count { it.verifiedQr },
                         savePhotosEnabled = savePhotosEnabled,
                         notifPreviewEnabled = notifPreviewEnabled,
+                        disappearingEnabled = disappearingEnabled,
+                        disappearingTtlHours = disappearingTtlHours,
                         onToggleSavePhotos = { enabled ->
                             savePhotosEnabled = enabled
                             prefs.edit().putBoolean(KEY_SAVE_PHOTOS, enabled).apply()
@@ -1263,6 +1379,24 @@ private fun PrimaApp(
                         onToggleNotifPreview = { enabled ->
                             notifPreviewEnabled = enabled
                             prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
+                        },
+                        onToggleDisappearing = { enabled ->
+                            disappearingEnabled = enabled
+                            val nextHours = if (enabled && disappearingTtlHours == 0) DEFAULT_TTL_HOURS else disappearingTtlHours
+                            disappearingTtlHours = nextHours
+                            prefs.edit()
+                                .putBoolean(KEY_DISAPPEARING_ENABLED, enabled)
+                                .putInt(KEY_DISAPPEARING_TTL_HOURS, nextHours)
+                                .apply()
+                        },
+                        onSelectDisappearingTtl = { hours ->
+                            disappearingTtlHours = hours
+                            val enabled = hours > 0
+                            disappearingEnabled = enabled
+                            prefs.edit()
+                                .putInt(KEY_DISAPPEARING_TTL_HOURS, hours)
+                                .putBoolean(KEY_DISAPPEARING_ENABLED, enabled)
+                                .apply()
                         },
                         onCopyId = {
                             context.getSystemService(ClipboardManager::class.java)
@@ -1592,12 +1726,17 @@ private fun SettingsTab(
     verifiedFriendCount: Int,
     savePhotosEnabled: Boolean,
     notifPreviewEnabled: Boolean,
+    disappearingEnabled: Boolean,
+    disappearingTtlHours: Int,
     onToggleSavePhotos: (Boolean) -> Unit,
     onToggleNotifPreview: (Boolean) -> Unit,
+    onToggleDisappearing: (Boolean) -> Unit,
+    onSelectDisappearingTtl: (Int) -> Unit,
     onCopyId: () -> Unit,
     onShowQr: () -> Unit
 ) {
     var copiedNotice by remember { mutableStateOf(false) }
+    var showTtlDialog by remember { mutableStateOf(false) }
 
     LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp)) {
         item {
@@ -1619,6 +1758,28 @@ private fun SettingsTab(
                         Text("QRを表示", color = AccentTeal)
                     }
                 }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+        item {
+            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("消えるメッセージ（鍵破棄）", color = TextPrimary, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = if (disappearingEnabled && disappearingTtlHours > 0) "ON（${ttlLabel(disappearingTtlHours)}でDEK破棄・削除）" else "OFF（期限なし）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                }
+                Switch(checked = disappearingEnabled && disappearingTtlHours > 0, onCheckedChange = onToggleDisappearing)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable { showTtlDialog = true }.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("次の期間が経ったら破棄", color = TextPrimary, style = MaterialTheme.typography.bodyMedium)
+                Text(ttlLabel(if (disappearingEnabled) disappearingTtlHours else 0), color = AccentTeal, fontWeight = FontWeight.SemiBold)
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
@@ -1650,6 +1811,33 @@ private fun SettingsTab(
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
+    }
+
+    if (showTtlDialog) {
+        val options = listOf(24, 168, 0)
+        AlertDialog(
+            onDismissRequest = { showTtlDialog = false },
+            containerColor = SurfaceDark,
+            title = { Text("消えるメッセージの期間", color = TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    options.forEach { hours ->
+                        TextButton(
+                            onClick = {
+                                onSelectDisappearingTtl(hours)
+                                showTtlDialog = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(ttlLabel(hours), color = if (hours == disappearingTtlHours) AccentTeal else TextPrimary)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTtlDialog = false }) { Text("閉じる", color = TextMuted) }
+            }
+        )
     }
 }
 
@@ -1726,7 +1914,7 @@ private fun ChatRoomScreen(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(messages) { msg ->
+            items(messages, key = { "${it.msgId}-${it.time}-${it.isMine}" }) { msg ->
                 val bitmap = remember(msg.imageB64) { decodeBitmapBase64(msg.imageB64) }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start) {
                     Surface(
