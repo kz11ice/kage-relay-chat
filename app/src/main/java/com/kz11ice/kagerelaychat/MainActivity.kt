@@ -28,18 +28,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,11 +59,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubble
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.People
-import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -95,7 +86,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -109,23 +99,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.InvertedLuminanceSource
 import com.google.zxing.LuminanceSource
 import com.google.zxing.MultiFormatReader
-import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
@@ -141,7 +126,6 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.nio.ByteBuffer
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
@@ -155,7 +139,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.spec.GCMParameterSpec
@@ -225,7 +208,7 @@ private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
 private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
 
 private val networkExecutor = Executors.newSingleThreadExecutor()
-private val scanExecutor = Executors.newSingleThreadExecutor()
+private val decodeExecutor = Executors.newSingleThreadExecutor()
 private val mainHandler = Handler(Looper.getMainLooper())
 
 private fun buildPrimaQrPayload(selfId: String, pubKeyB64: String): String =
@@ -264,58 +247,6 @@ private fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap? {
         bmp
     } catch (_: Exception) {
         null
-    }
-}
-
-private fun extractFullRotatedYuv(
-    yBuffer: ByteBuffer,
-    width: Int,
-    height: Int,
-    rowStride: Int,
-    rotationDegrees: Int
-): Triple<ByteArray, Int, Int>? {
-    if (width <= 0 || height <= 0 || rowStride <= 0) return null
-    val copy = ByteArray(yBuffer.remaining())
-    yBuffer.get(copy)
-
-    val fullY = ByteArray(width * height)
-    for (row in 0 until height) {
-        val srcOffset = row * rowStride
-        if (srcOffset + width > copy.size) return null
-        System.arraycopy(copy, srcOffset, fullY, row * width, width)
-    }
-
-    return when (((rotationDegrees % 360) + 360) % 360) {
-        90 -> {
-            val out = ByteArray(width * height)
-            for (y in 0 until height) {
-                for (x in 0 until width) {
-                    val nx = height - 1 - y
-                    val ny = x
-                    out[ny * height + nx] = fullY[y * width + x]
-                }
-            }
-            Triple(out, height, width)
-        }
-        180 -> {
-            val out = ByteArray(width * height)
-            for (i in fullY.indices) {
-                out[fullY.size - 1 - i] = fullY[i]
-            }
-            Triple(out, width, height)
-        }
-        270 -> {
-            val out = ByteArray(width * height)
-            for (y in 0 until height) {
-                for (x in 0 until width) {
-                    val nx = y
-                    val ny = width - 1 - x
-                    out[ny * height + nx] = fullY[y * width + x]
-                }
-            }
-            Triple(out, height, width)
-        }
-        else -> Triple(fullY, width, height)
     }
 }
 
@@ -858,20 +789,41 @@ private fun loadState(context: Context): LoadedState? {
 }
 
 class MainActivity : ComponentActivity() {
+    private var sharedTextState by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ensureNotificationChannel(this)
+        sharedTextState = extractSharedText(intent)
         setContent {
             MaterialTheme(colorScheme = PrimaDarkScheme) {
-                PrimaApp()
+                PrimaApp(
+                    sharedText = sharedTextState,
+                    onConsumeSharedText = { sharedTextState = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        sharedTextState = extractSharedText(intent)
+    }
+
+    private fun extractSharedText(intent: Intent?): String? {
+        if (intent?.action != Intent.ACTION_SEND) return null
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+        return if (text.isNullOrBlank()) null else text
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PrimaApp() {
+private fun PrimaApp(
+    sharedText: String?,
+    onConsumeSharedText: () -> Unit
+) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -910,7 +862,6 @@ private fun PrimaApp() {
     var activeChatFriendId by remember { mutableStateOf<String?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
     var showQrDialog by remember { mutableStateOf(false) }
-    var showQrScanner by remember { mutableStateOf(false) }
     var scannedCandidate by remember { mutableStateOf<ParsedPrimaQr?>(null) }
     var copiedNotice by remember { mutableStateOf(false) }
     var messagesVersion by remember { mutableIntStateOf(0) }
@@ -941,28 +892,50 @@ private fun PrimaApp() {
         }
     }
 
-    val cameraPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        showAddSheet = false
-        if (granted) {
-            showQrScanner = true
-        } else {
-            showQrScanner = false
-            scope.launch {
-                snackbarHostState.showSnackbar("カメラが拒否されたため友達画面に戻りました")
+    LaunchedEffect(sharedText) {
+        val raw = sharedText ?: return@LaunchedEffect
+        onConsumeSharedText()
+        val parsed = parsePrimaQrPayload(raw)
+        if (parsed != null) {
+            if (parsed.id == myInviteCode) {
+                snackbarHostState.showSnackbar("自分のQRコードは追加できません")
+            } else {
+                currentTab = MainTab.FRIENDS
+                scannedCandidate = parsed
             }
+        } else {
+            currentTab = MainTab.FRIENDS
+            showAddSheet = true
+            snackbarHostState.showSnackbar("共有されたテキストを確認してください")
         }
     }
 
-    fun requestQrScan() {
-        showAddSheet = false
-        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            showQrScanner = true
-        } else {
-            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+    val imageQrPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        decodeExecutor.execute {
+            val bmp = try {
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            } catch (_: Exception) {
+                null
+            }
+            val decoded = bmp?.let { decodeQrFromBitmap(it) }
+            bmp?.recycle()
+            mainHandler.post {
+                if (decoded.isNullOrBlank()) {
+                    scope.launch { snackbarHostState.showSnackbar("画像からQRコードを検出できませんでした") }
+                } else {
+                    val parsed = parsePrimaQrPayload(decoded)
+                    if (parsed == null) {
+                        scope.launch { snackbarHostState.showSnackbar("PRIMAのQRコードではありません") }
+                    } else if (parsed.id == myInviteCode) {
+                        scope.launch { snackbarHostState.showSnackbar("自分のQRコードは追加できません") }
+                    } else {
+                        scannedCandidate = parsed
+                    }
+                }
+            }
         }
     }
 
@@ -1142,7 +1115,7 @@ private fun PrimaApp() {
         ) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
             if (!activeFriend.verifiedQr) {
-                scope.launch { snackbarHostState.showSnackbar("相互QRスキャン完了後に送信できます") }
+                scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
                 return@rememberLauncherForActivityResult
             }
             val peerPub = peerPubKeys[activeFriend.id] ?: return@rememberLauncherForActivityResult
@@ -1182,7 +1155,7 @@ private fun PrimaApp() {
                 val trimmed = text.trim()
                 if (trimmed.isNotEmpty()) {
                     if (!activeFriend.verifiedQr) {
-                        scope.launch { snackbarHostState.showSnackbar("相互QRスキャン完了後に送信できます") }
+                        scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
                         return@ChatRoomScreen
                     }
                     val peerPub = peerPubKeys[activeFriend.id]
@@ -1250,10 +1223,16 @@ private fun PrimaApp() {
                         )
                         if (currentTab == MainTab.FRIENDS) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { requestQrScan() }) {
+                                IconButton(
+                                    onClick = {
+                                        imageQrPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    }
+                                ) {
                                     Icon(
-                                        imageVector = Icons.Default.PhotoCamera,
-                                        contentDescription = "QRを読み取る",
+                                        imageVector = Icons.Default.Image,
+                                        contentDescription = "画像からQR読込",
                                         tint = AccentTeal
                                     )
                                 }
@@ -1490,11 +1469,29 @@ private fun PrimaApp() {
                 }
 
                 HorizontalDivider(color = Color(0xFF2B343F))
-                Text(
-                    text = "相手のIDを貼って申請する",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "純正カメラの読取結果 / ID を貼る",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(ClipboardManager::class.java)
+                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                            pasteCode = clip
+                            statusMsg = null
+                        }
+                    ) {
+                        Icon(Icons.Default.ContentPaste, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("貼付", color = AccentTeal)
+                    }
+                }
                 OutlinedTextField(
                     value = tempName,
                     onValueChange = { tempName = it },
@@ -1512,8 +1509,9 @@ private fun PrimaApp() {
                         pasteCode = it
                         statusMsg = null
                     },
-                    label = { Text("相手の招待コード / ID を貼り付け") },
-                    singleLine = true,
+                    label = { Text("PRIMA:1:... または KR-... を貼り付け") },
+                    singleLine = false,
+                    maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = AccentTeal,
@@ -1529,11 +1527,22 @@ private fun PrimaApp() {
                 }
                 Button(
                     onClick = {
+                        val parsedQr = parsePrimaQrPayload(pasteCode)
+                        if (parsedQr != null) {
+                            if (parsedQr.id == myInviteCode) {
+                                statusMsg = "自分のQRコードは追加できません"
+                            } else {
+                                showAddSheet = false
+                                scannedCandidate = parsedQr
+                            }
+                            return@Button
+                        }
+
                         val code = normalizeId(pasteCode)
                         when {
-                            code.isEmpty() -> statusMsg = "IDを貼り付けてください"
+                            code.isEmpty() -> statusMsg = "PRIMA:1:... または ID を貼り付けてください"
                             code == myInviteCode -> statusMsg = "自分のIDは追加できません"
-                            !isValidRelayId(code) -> statusMsg = "ID形式が正しくありません（KR-...）"
+                            !isValidRelayId(code) -> statusMsg = "形式が正しくありません（PRIMA:1:... または KR-...）"
                             friends.any { friend -> friend.id == code } ->
                                 statusMsg = "すでに登録済みです（上書きしません）"
                             else -> {
@@ -1563,7 +1572,7 @@ private fun PrimaApp() {
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = BubbleMine, contentColor = TextPrimary)
                 ) {
-                    Text("申請を送る")
+                    Text("検証して追加 / 申請を送る")
                 }
                 Spacer(Modifier.height(16.dp))
             }
@@ -1584,7 +1593,7 @@ private fun PrimaApp() {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text("自分のQRコード", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                    Text("相互スキャンで追加されます（1アプリ1QR）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    Text("純正カメラで読み取り → コピーまたは共有で追加", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                     if (qrBitmap != null) {
                         Box(
                             modifier = Modifier
@@ -1609,23 +1618,6 @@ private fun PrimaApp() {
                 }
             }
         }
-    }
-
-    if (showQrScanner) {
-        QrScannerDialog(
-            onDismiss = { showQrScanner = false },
-            onScanned = { raw ->
-                showQrScanner = false
-                val parsed = parsePrimaQrPayload(raw)
-                if (parsed == null) {
-                    scope.launch { snackbarHostState.showSnackbar("PRIMAのQRコードではありません") }
-                } else if (parsed.id == myInviteCode) {
-                    scope.launch { snackbarHostState.showSnackbar("自分のQRコードは追加できません") }
-                } else {
-                    scannedCandidate = parsed
-                }
-            }
-        )
     }
 
     val candidate = scannedCandidate
@@ -1660,7 +1652,7 @@ private fun PrimaApp() {
                         if (idx >= 0) {
                             friends[idx] = friends[idx].copy(
                                 verifiedQr = true,
-                                lastMessage = "QR検証済み（相手側もスキャン待ち）",
+                                lastMessage = "QR検証済み（相手側も確認待ち）",
                                 lastTime = nowTimeString()
                             )
                         } else {
@@ -1669,7 +1661,7 @@ private fun PrimaApp() {
                                 FriendItem(
                                     id = candidate.id,
                                     name = defaultName,
-                                    lastMessage = "QR検証済み（相手側もスキャン待ち）",
+                                    lastMessage = "QR検証済み（相手側も確認待ち）",
                                     lastTime = nowTimeString(),
                                     unread = 0,
                                     verifiedQr = true
@@ -1692,199 +1684,6 @@ private fun PrimaApp() {
                 }
             }
         )
-    }
-}
-
-@Composable
-private fun QrScannerDialog(
-    onDismiss: () -> Unit,
-    onScanned: (String) -> Unit
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var emitted by remember { mutableStateOf(false) }
-    var analyzedFrames by remember { mutableIntStateOf(0) }
-    var cameraRef by remember { mutableStateOf<Camera?>(null) }
-    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
-
-    val imageQrPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri == null || emitted) return@rememberLauncherForActivityResult
-        scanExecutor.execute {
-            val bmp = try {
-                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-            } catch (_: Exception) {
-                null
-            }
-            val decoded = bmp?.let { decodeQrFromBitmap(it) }
-            bmp?.recycle()
-            if (!decoded.isNullOrBlank()) {
-                mainHandler.post {
-                    if (!emitted) {
-                        emitted = true
-                        onScanned(decoded)
-                    }
-                }
-            }
-        }
-    }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            color = BgDark,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("QRコードを読み取り", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "閉じる", tint = TextPrimary)
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black)
-                        .pointerInput(cameraRef, previewViewRef) {
-                            detectTapGestures { offset ->
-                                val cam = cameraRef ?: return@detectTapGestures
-                                val pv = previewViewRef ?: return@detectTapGestures
-                                val factory = pv.meteringPointFactory
-                                val point = factory.createPoint(offset.x, offset.y)
-                                val action = FocusMeteringAction.Builder(
-                                    point,
-                                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                                )
-                                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
-                                    .build()
-                                cam.cameraControl.startFocusAndMetering(action)
-                            }
-                        }
-                ) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            val previewView = PreviewView(ctx).apply {
-                                scaleType = PreviewView.ScaleType.FILL_CENTER
-                            }
-                            previewViewRef = previewView
-                            val future = ProcessCameraProvider.getInstance(ctx)
-                            future.addListener({
-                                val provider = future.get()
-                                val preview = Preview.Builder().build().also {
-                                    it.setSurfaceProvider(previewView.surfaceProvider)
-                                }
-                                val analysis = ImageAnalysis.Builder()
-                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                    .build()
-                                val reader = MultiFormatReader().apply {
-                                    setHints(
-                                        mapOf(
-                                            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                                            DecodeHintType.TRY_HARDER to true
-                                        )
-                                    )
-                                }
-                                analysis.setAnalyzer(scanExecutor) { image ->
-                                    if (emitted) {
-                                        image.close()
-                                        return@setAnalyzer
-                                    }
-                                    try {
-                                        val yPlane = image.planes[0]
-                                        val rotation = image.imageInfo.rotationDegrees
-                                        val extracted = extractFullRotatedYuv(
-                                            yBuffer = yPlane.buffer,
-                                            width = image.width,
-                                            height = image.height,
-                                            rowStride = yPlane.rowStride,
-                                            rotationDegrees = rotation
-                                        )
-                                        mainHandler.post { analyzedFrames += 1 }
-                                        if (extracted != null) {
-                                            val (data, w, h) = extracted
-                                            val source = PlanarYUVLuminanceSource(data, w, h, 0, 0, w, h, false)
-                                            val text = decodeQrFromLuminance(source, reader)
-                                            if (!text.isNullOrBlank()) {
-                                                emitted = true
-                                                provider.unbindAll()
-                                                mainHandler.post { onScanned(text) }
-                                            }
-                                        }
-                                    } catch (_: Exception) {
-                                        // 未検出フレームは無視
-                                    } finally {
-                                        image.close()
-                                    }
-                                }
-                                try {
-                                    provider.unbindAll()
-                                    val camera = provider.bindToLifecycle(
-                                        lifecycleOwner,
-                                        CameraSelector.DEFAULT_BACK_CAMERA,
-                                        preview,
-                                        analysis
-                                    )
-                                    cameraRef = camera
-                                    val centerPoint = previewView.meteringPointFactory.createPoint(0.5f, 0.5f)
-                                    camera.cameraControl.startFocusAndMetering(
-                                        FocusMeteringAction.Builder(
-                                            centerPoint,
-                                            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                                        ).build()
-                                    )
-                                } catch (_: Exception) {
-                                    // 初期化失敗時は閉じる操作で復帰
-                                }
-                            }, ContextCompat.getMainExecutor(ctx))
-                            previewView
-                        }
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "タップでAF・解析: ${analyzedFrames}f",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            imageQrPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
-                        border = BorderStroke(1.dp, AccentTeal)
-                    ) {
-                        Text("画像から読込", color = AccentTeal, style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            try {
-                ProcessCameraProvider.getInstance(context).get().unbindAll()
-            } catch (_: Exception) {
-                // 破棄時エラー無視
-            }
-        }
     }
 }
 
