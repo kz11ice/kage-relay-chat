@@ -107,14 +107,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.google.zxing.BarcodeFormat
-import com.google.zxing.BinaryBitmap
-import com.google.zxing.DecodeHintType
-import com.google.zxing.InvertedLuminanceSource
-import com.google.zxing.LuminanceSource
-import com.google.zxing.MultiFormatReader
-import com.google.zxing.RGBLuminanceSource
-import com.google.zxing.common.GlobalHistogramBinarizer
-import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -209,7 +201,6 @@ private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
 private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
 
 private val networkExecutor = Executors.newSingleThreadExecutor()
-private val decodeExecutor = Executors.newSingleThreadExecutor()
 private val mainHandler = Handler(Looper.getMainLooper())
 
 private fun buildPrimaQrPayload(selfId: String, pubKeyB64: String): String =
@@ -218,21 +209,18 @@ private fun buildPrimaQrPayload(selfId: String, pubKeyB64: String): String =
 private fun parsePrimaQrPayload(raw: String): ParsedPrimaQr? {
     val trimmed = raw.trim()
     val payload = if (trimmed.startsWith("prima://add", ignoreCase = true)) {
-        val uri = Uri.parse(trimmed)
-        uri.getQueryParameter("payload")?.trim().orEmpty()
+        Uri.parse(trimmed).getQueryParameter("payload")?.trim().orEmpty()
     } else {
         trimmed
     }
     val parts = payload.split(":", limit = 4)
-    if (parts.size != 4) return null
-    if (parts[0] != "PRIMA" || parts[1] != "1") return null
+    if (parts.size != 4 || parts[0] != "PRIMA" || parts[1] != "1") return null
     val id = normalizeId(parts[2])
     val pub = parts[3].trim()
     if (!isValidRelayId(id) || pub.isBlank()) return null
     return try {
         val decoded = Base64.decode(pub, Base64.NO_WRAP)
-        val kf = KeyFactory.getInstance("EC")
-        kf.generatePublic(X509EncodedKeySpec(decoded))
+        KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(decoded))
         ParsedPrimaQr(id, pub)
     } catch (_: Exception) {
         null
@@ -242,60 +230,20 @@ private fun parsePrimaQrPayload(raw: String): ParsedPrimaQr? {
 private fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap? {
     return try {
         val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, sizePx, sizePx)
-        val bmp = Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
-        for (x in 0 until matrix.width) {
-            for (y in 0 until matrix.height) {
-                bmp.setPixel(
-                    x,
-                    y,
-                    if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
-                )
+        Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.ARGB_8888).apply {
+            for (x in 0 until matrix.width) {
+                for (y in 0 until matrix.height) {
+                    setPixel(
+                        x,
+                        y,
+                        if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                    )
+                }
             }
         }
-        bmp
     } catch (_: Exception) {
         null
     }
-}
-
-private fun decodeQrFromLuminance(source: LuminanceSource, reader: MultiFormatReader): String? {
-    val candidates = listOf(
-        BinaryBitmap(HybridBinarizer(source)),
-        BinaryBitmap(HybridBinarizer(InvertedLuminanceSource(source))),
-        BinaryBitmap(GlobalHistogramBinarizer(source)),
-        BinaryBitmap(GlobalHistogramBinarizer(InvertedLuminanceSource(source)))
-    )
-    return try {
-        for (bitmap in candidates) {
-            try {
-                val text = reader.decodeWithState(bitmap).text
-                if (!text.isNullOrBlank()) return text
-            } catch (_: Exception) {
-                // 次の二値化手法へフォールバック
-            }
-        }
-        null
-    } finally {
-        reader.reset()
-    }
-}
-
-private fun decodeQrFromBitmap(bitmap: Bitmap): String? {
-    val w = bitmap.width
-    val h = bitmap.height
-    if (w <= 0 || h <= 0) return null
-    val pixels = IntArray(w * h)
-    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-    val source = RGBLuminanceSource(w, h, pixels)
-    val reader = MultiFormatReader().apply {
-        setHints(
-            mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.TRY_HARDER to true
-            )
-        )
-    }
-    return decodeQrFromLuminance(source, reader)
 }
 
 private fun ensureNotificationChannel(context: Context) {
@@ -342,7 +290,6 @@ private fun showLocalNotification(
         intent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
-    val displayBody = if (showPreview) body else "新着メッセージがあります"
     val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         Notification.Builder(context, NOTIF_CHANNEL_ID)
     } else {
@@ -352,13 +299,13 @@ private fun showLocalNotification(
     val notification = builder
         .setSmallIcon(R.drawable.app_icon)
         .setContentTitle(if (showPreview) title else "PRIMA")
-        .setContentText(displayBody)
+        .setContentText(if (showPreview) body else "新着メッセージがあります")
         .setAutoCancel(true)
         .setContentIntent(pi)
         .build()
 
-    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.notify(notifyId, notification)
+    (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+        .notify(notifyId, notification)
 }
 
 private fun saveJpegToGallery(context: Context, jpegBytes: ByteArray): Boolean {
@@ -437,9 +384,9 @@ private fun getOrCreateSelfKeyPair(context: Context): Pair<PrivateKey, String> {
     return kp.private to newPubB64
 }
 
-private fun loadPeerPubKeys(context: Context): MutableMap<String, String> {
-    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .getString(KEY_PEER_PUBKEYS, null) ?: return mutableMapOf()
+private fun loadStringMap(context: Context, key: String): MutableMap<String, String> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(key, null)
+        ?: return mutableMapOf()
     return try {
         val obj = JSONObject(raw)
         val out = mutableMapOf<String, String>()
@@ -455,12 +402,12 @@ private fun loadPeerPubKeys(context: Context): MutableMap<String, String> {
     }
 }
 
-private fun savePeerPubKeys(context: Context, map: Map<String, String>) {
+private fun saveStringMap(context: Context, key: String, map: Map<String, String>) {
     val obj = JSONObject()
     map.forEach { (k, v) -> obj.put(k, v) }
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
-        .putString(KEY_PEER_PUBKEYS, obj.toString())
+        .putString(key, obj.toString())
         .apply()
 }
 
@@ -524,9 +471,7 @@ private fun compressUriToJpegBytes(context: Context, uri: Uri, maxSide: Int = 90
         if (w <= 0 || h <= 0) return null
 
         var sample = 1
-        while (w / sample > maxSide * 2 || h / sample > maxSide * 2) {
-            sample *= 2
-        }
+        while (w / sample > maxSide * 2 || h / sample > maxSide * 2) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         val rawBmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             ?: return null
@@ -568,39 +513,8 @@ private fun isValidRelayId(id: String): Boolean =
     id.matches(Regex("^KR-[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$")) ||
         id.matches(Regex("^KR-[A-Z0-9]{8,32}$"))
 
-private fun loadAuthTokens(context: Context): MutableMap<String, String> {
-    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .getString(KEY_AUTH_TOKENS, null) ?: return mutableMapOf()
-    return try {
-        val obj = JSONObject(raw)
-        val out = mutableMapOf<String, String>()
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            out[k] = obj.optString(k, "")
-        }
-        out
-    } catch (_: Exception) {
-        mutableMapOf()
-    }
-}
-
-private fun saveAuthTokens(context: Context, tokens: Map<String, String>) {
-    val obj = JSONObject()
-    tokens.forEach { (k, v) -> obj.put(k, v) }
-    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .putString(KEY_AUTH_TOKENS, obj.toString())
-        .apply()
-}
-
-private fun sendRelayPacket(
-    toId: String,
-    bodyJson: JSONObject,
-    onResult: (Boolean) -> Unit
-) {
+private fun sendRelayPacket(toId: String, bodyJson: JSONObject) {
     networkExecutor.execute {
-        var ok = false
         var conn: HttpURLConnection? = null
         try {
             val url = URL("$RELAY_BASE_URL/send")
@@ -619,20 +533,16 @@ private fun sendRelayPacket(
                 writer.write(payload.toString())
                 writer.flush()
             }
-            ok = conn.responseCode in 200..299
+            conn.responseCode
         } catch (_: Exception) {
-            ok = false
+            // オフライン時は再試行なし
         } finally {
             conn?.disconnect()
         }
-        mainHandler.post { onResult(ok) }
     }
 }
 
-private fun pollRelayPackets(
-    boxId: String,
-    onMessages: (List<String>) -> Unit
-) {
+private fun pollRelayPackets(boxId: String, onMessages: (List<String>) -> Unit) {
     networkExecutor.execute {
         val bodies = mutableListOf<String>()
         var conn: HttpURLConnection? = null
@@ -645,21 +555,17 @@ private fun pollRelayPackets(
                 readTimeout = 8000
             }
             if (conn.responseCode in 200..299) {
-                val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use {
-                    it.readText()
-                }
-                val root = JSONObject(text)
-                val arr = root.optJSONArray("messages")
+                val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                val arr = JSONObject(text).optJSONArray("messages")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
-                        val item = arr.optJSONObject(i) ?: continue
-                        val b = item.optString("body", "")
+                        val b = arr.optJSONObject(i)?.optString("body", "").orEmpty()
                         if (b.isNotBlank()) bodies.add(b)
                     }
                 }
             }
         } catch (_: Exception) {
-            // 通信失敗時は次のポーリングで再試行
+            // 次のポーリングで再試行
         } finally {
             conn?.disconnect()
         }
@@ -675,52 +581,44 @@ private fun saveState(
     messagesByFriend: Map<String, List<ChatMessage>>,
     pendingRequests: List<PendingRequest>
 ) {
-    val root = JSONObject()
-    val friendsArr = JSONArray()
-    friends.forEach { f ->
-        friendsArr.put(
-            JSONObject().apply {
-                put("id", f.id)
-                put("name", f.name)
-                put("lastMessage", f.lastMessage)
-                put("lastTime", f.lastTime)
-                put("unread", f.unread)
-                put("verifiedQr", f.verifiedQr)
+    val root = JSONObject().apply {
+        put("friends", JSONArray().apply {
+            friends.forEach { f ->
+                put(JSONObject().apply {
+                    put("id", f.id)
+                    put("name", f.name)
+                    put("lastMessage", f.lastMessage)
+                    put("lastTime", f.lastTime)
+                    put("unread", f.unread)
+                    put("verifiedQr", f.verifiedQr)
+                })
             }
-        )
-    }
-    root.put("friends", friendsArr)
-
-    val pendingArr = JSONArray()
-    pendingRequests.forEach { p ->
-        pendingArr.put(
-            JSONObject().apply {
-                put("fromId", p.fromId)
-                put("fromName", p.fromName)
-                put("fromPubKey", p.fromPubKey)
-                put("time", p.time)
+        })
+        put("pendingRequests", JSONArray().apply {
+            pendingRequests.forEach { p ->
+                put(JSONObject().apply {
+                    put("fromId", p.fromId)
+                    put("fromName", p.fromName)
+                    put("fromPubKey", p.fromPubKey)
+                    put("time", p.time)
+                })
             }
-        )
+        })
+        put("messages", JSONObject().apply {
+            messagesByFriend.forEach { (friendId, list) ->
+                put(friendId, JSONArray().apply {
+                    list.forEach { m ->
+                        put(JSONObject().apply {
+                            put("text", m.text)
+                            put("isMine", m.isMine)
+                            put("time", m.time)
+                            if (!m.imageB64.isNullOrBlank()) put("img", m.imageB64)
+                        })
+                    }
+                })
+            }
+        })
     }
-    root.put("pendingRequests", pendingArr)
-
-    val msgsObj = JSONObject()
-    messagesByFriend.forEach { (friendId, list) ->
-        val arr = JSONArray()
-        list.forEach { m ->
-            arr.put(
-                JSONObject().apply {
-                    put("text", m.text)
-                    put("isMine", m.isMine)
-                    put("time", m.time)
-                    if (!m.imageB64.isNullOrBlank()) put("img", m.imageB64)
-                }
-            )
-        }
-        msgsObj.put(friendId, arr)
-    }
-    root.put("messages", msgsObj)
-
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .putString(KEY_STATE_JSON, root.toString())
@@ -739,60 +637,78 @@ private fun loadState(context: Context): LoadedState? {
     return try {
         val root = JSONObject(raw)
         val friendsArr = root.optJSONArray("friends") ?: return null
-        val friends = mutableListOf<FriendItem>()
-        for (i in 0 until friendsArr.length()) {
+        val friends = (0 until friendsArr.length()).map { i ->
             val o = friendsArr.getJSONObject(i)
-            friends.add(
-                FriendItem(
-                    id = o.getString("id"),
-                    name = o.getString("name"),
-                    lastMessage = o.optString("lastMessage", ""),
-                    lastTime = o.optString("lastTime", ""),
-                    unread = o.optInt("unread", 0),
-                    verifiedQr = o.optBoolean("verifiedQr", false)
-                )
+            FriendItem(
+                id = o.getString("id"),
+                name = o.getString("name"),
+                lastMessage = o.optString("lastMessage", ""),
+                lastTime = o.optString("lastTime", ""),
+                unread = o.optInt("unread", 0),
+                verifiedQr = o.optBoolean("verifiedQr", false)
             )
         }
-
-        val pendingList = mutableListOf<PendingRequest>()
         val pendingArr = root.optJSONArray("pendingRequests")
-        if (pendingArr != null) {
-            for (i in 0 until pendingArr.length()) {
+        val pending = if (pendingArr != null) {
+            (0 until pendingArr.length()).map { i ->
                 val p = pendingArr.getJSONObject(i)
-                pendingList.add(
-                    PendingRequest(
-                        fromId = p.getString("fromId"),
-                        fromName = p.optString("fromName", p.getString("fromId")),
-                        fromPubKey = p.optString("fromPubKey", ""),
-                        time = p.optString("time", "")
-                    )
+                PendingRequest(
+                    fromId = p.getString("fromId"),
+                    fromName = p.optString("fromName", p.getString("fromId")),
+                    fromPubKey = p.optString("fromPubKey", ""),
+                    time = p.optString("time", "")
                 )
             }
+        } else {
+            emptyList()
         }
-
         val msgsObj = root.optJSONObject("messages") ?: JSONObject()
         val messagesByFriend = mutableMapOf<String, List<ChatMessage>>()
         val keys = msgsObj.keys()
         while (keys.hasNext()) {
             val k = keys.next()
             val arr = msgsObj.optJSONArray(k) ?: continue
-            val list = mutableListOf<ChatMessage>()
-            for (i in 0 until arr.length()) {
+            messagesByFriend[k] = (0 until arr.length()).map { i ->
                 val m = arr.getJSONObject(i)
-                list.add(
-                    ChatMessage(
-                        text = m.getString("text"),
-                        isMine = m.optBoolean("isMine", true),
-                        time = m.optString("time", ""),
-                        imageB64 = m.optString("img", "").ifBlank { null }
-                    )
+                ChatMessage(
+                    text = m.getString("text"),
+                    isMine = m.optBoolean("isMine", true),
+                    time = m.optString("time", ""),
+                    imageB64 = m.optString("img", "").ifBlank { null }
                 )
             }
-            messagesByFriend[k] = list
         }
-        LoadedState(friends, messagesByFriend, pendingList)
+        LoadedState(friends, messagesByFriend, pending)
     } catch (_: Exception) {
         null
+    }
+}
+
+private fun ensureAuthToken(context: Context, authTokens: MutableMap<String, String>, id: String) {
+    if (!authTokens.containsKey(id)) {
+        authTokens[id] = generateAuthToken()
+        saveStringMap(context, KEY_AUTH_TOKENS, authTokens)
+    }
+}
+
+private fun upsertFriend(
+    friends: MutableList<FriendItem>,
+    id: String,
+    name: String,
+    lastMessage: String,
+    verifiedQr: Boolean
+) {
+    val timeStr = nowTimeString()
+    val idx = friends.indexOfFirst { it.id == id }
+    if (idx >= 0) {
+        friends[idx] = friends[idx].copy(
+            name = if (friends[idx].name.startsWith("Friend-") && name.isNotBlank()) name else friends[idx].name,
+            verifiedQr = friends[idx].verifiedQr || verifiedQr,
+            lastMessage = lastMessage,
+            lastTime = timeStr
+        )
+    } else {
+        friends.add(0, FriendItem(id, name, lastMessage, timeStr, 0, verifiedQr))
     }
 }
 
@@ -819,13 +735,10 @@ class MainActivity : ComponentActivity() {
         incomingQrText = extractIncomingQrText(intent)
     }
 
-    private fun extractIncomingQrText(intent: Intent?): String? {
-        if (intent == null) return null
-        return when (intent.action) {
-            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.ifBlank { null }
-            Intent.ACTION_VIEW -> intent.dataString?.trim()?.ifBlank { null }
-            else -> null
-        }
+    private fun extractIncomingQrText(intent: Intent?): String? = when (intent?.action) {
+        Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.ifBlank { null }
+        Intent.ACTION_VIEW -> intent.dataString?.trim()?.ifBlank { null }
+        else -> null
     }
 }
 
@@ -845,28 +758,21 @@ private fun PrimaApp(
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { /* 許可結果はOS設定で管理 */ }
+    ) { /* OS設定で管理 */ }
 
     LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
-                PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
     val myInviteCode = remember { getOrCreateSelfId(context) }
-    val keyPair = remember { getOrCreateSelfKeyPair(context) }
-    val myPrivateKey = keyPair.first
-    val myPublicKeyB64 = keyPair.second
-    val myQrPayload = remember(myInviteCode, myPublicKeyB64) {
-        buildPrimaQrPayload(myInviteCode, myPublicKeyB64)
-    }
-    val peerPubKeys = remember { loadPeerPubKeys(context) }
-    val authTokens = remember { loadAuthTokens(context) }
-
+    val (myPrivateKey, myPublicKeyB64) = remember { getOrCreateSelfKeyPair(context) }
+    val myQrPayload = remember(myInviteCode, myPublicKeyB64) { buildPrimaQrPayload(myInviteCode, myPublicKeyB64) }
+    val peerPubKeys = remember { loadStringMap(context, KEY_PEER_PUBKEYS) }
+    val authTokens = remember { loadStringMap(context, KEY_AUTH_TOKENS) }
     val loaded = remember { loadState(context) }
 
     var currentTab by remember { mutableStateOf(MainTab.TALKS) }
@@ -878,28 +784,58 @@ private fun PrimaApp(
 
     val friends = remember {
         mutableStateListOf<FriendItem>().apply {
-            if (loaded != null && loaded.friends.isNotEmpty()) {
-                addAll(loaded.friends)
-            }
+            if (loaded != null && loaded.friends.isNotEmpty()) addAll(loaded.friends)
         }
     }
-
     val pendingRequests = remember {
         mutableStateListOf<PendingRequest>().apply {
-            if (loaded != null) {
-                addAll(loaded.pendingRequests)
-            }
+            if (loaded != null) addAll(loaded.pendingRequests)
+        }
+    }
+    val messagesByFriend = remember {
+        mutableMapOf<String, MutableList<ChatMessage>>().apply {
+            loaded?.messagesByFriend?.forEach { (k, v) -> put(k, v.toMutableList()) }
         }
     }
 
-    val messagesByFriend = remember {
-        mutableMapOf<String, MutableList<ChatMessage>>().apply {
-            if (loaded != null) {
-                loaded.messagesByFriend.forEach { (k, v) ->
-                    put(k, v.toMutableList())
-                }
-            }
+    fun appendIncomingMessage(
+        fromId: String,
+        text: String,
+        previewLabel: String,
+        imageB64: String? = null
+    ) {
+        val timeStr = nowTimeString()
+        messagesByFriend.getOrPut(fromId) { mutableListOf() }
+            .add(ChatMessage(text, false, timeStr, imageB64 = imageB64))
+        messagesVersion += 1
+        val idx = friends.indexOfFirst { it.id == fromId }
+        val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
+        if (idx >= 0) {
+            val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
+            friends[idx] = friends[idx].copy(lastMessage = previewLabel, lastTime = timeStr, unread = unread)
         }
+        if (activeChatFriendId != fromId) {
+            showLocalNotification(context, senderName, previewLabel, fromId.hashCode(), notifPreviewEnabled)
+        }
+    }
+
+    fun appendOutgoingMessage(
+        friendId: String,
+        text: String,
+        previewLabel: String,
+        packet: JSONObject,
+        imageB64: String? = null
+    ) {
+        val timeStr = nowTimeString()
+        messagesByFriend.getOrPut(friendId) { mutableListOf() }
+            .add(ChatMessage(text, true, timeStr, imageB64 = imageB64))
+        messagesVersion += 1
+        val idx = friends.indexOfFirst { it.id == friendId }
+        if (idx >= 0) {
+            friends[idx] = friends[idx].copy(lastMessage = previewLabel, lastTime = timeStr, unread = 0)
+        }
+        saveState(context, friends, messagesByFriend, pendingRequests)
+        sendRelayPacket(friendId, packet)
     }
 
     LaunchedEffect(incomingQr) {
@@ -920,46 +856,12 @@ private fun PrimaApp(
         }
     }
 
-    val imageQrPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        decodeExecutor.execute {
-            val bmp = try {
-                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-            } catch (_: Exception) {
-                null
-            }
-            val decoded = bmp?.let { decodeQrFromBitmap(it) }
-            bmp?.recycle()
-            mainHandler.post {
-                if (decoded.isNullOrBlank()) {
-                    scope.launch { snackbarHostState.showSnackbar("画像からQRコードを検出できませんでした") }
-                } else {
-                    val parsed = parsePrimaQrPayload(decoded)
-                    if (parsed == null) {
-                        scope.launch { snackbarHostState.showSnackbar("PRIMAのQRコードではありません") }
-                    } else if (parsed.id == myInviteCode) {
-                        scope.launch { snackbarHostState.showSnackbar("自分のQRコードは追加できません") }
-                    } else {
-                        scannedCandidate = parsed
-                    }
-                }
-            }
-        }
-    }
-
     LaunchedEffect(myInviteCode) {
         while (true) {
             pollRelayPackets(myInviteCode) { rawBodies ->
                 var changed = false
                 rawBodies.forEach { raw ->
-                    val json = try {
-                        JSONObject(raw)
-                    } catch (_: Exception) {
-                        null
-                    } ?: return@forEach
-
+                    val json = try { JSONObject(raw) } catch (_: Exception) { null } ?: return@forEach
                     val type = json.optString("type", "")
                     val fromId = normalizeId(json.optString("fromId", ""))
                     if (fromId.isEmpty() || fromId == myInviteCode) return@forEach
@@ -969,18 +871,10 @@ private fun PrimaApp(
                             val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
                             val fromPub = json.optString("pubKey", "")
                             val existingPub = peerPubKeys[fromId]
-                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) {
-                                return@forEach
-                            }
+                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) return@forEach
                             if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
                                 pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
-                                showLocalNotification(
-                                    context,
-                                    "友達申請",
-                                    "${fromName}から申請が届きました",
-                                    fromId.hashCode(),
-                                    notifPreviewEnabled
-                                )
+                                showLocalNotification(context, "友達申請", "${fromName}から申請が届きました", fromId.hashCode(), notifPreviewEnabled)
                                 changed = true
                             }
                         }
@@ -988,36 +882,18 @@ private fun PrimaApp(
                             val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
                             val fromPub = json.optString("pubKey", "")
                             val existingPub = peerPubKeys[fromId]
-                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) {
-                                return@forEach
-                            }
+                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) return@forEach
                             if (fromPub.isNotBlank()) {
                                 peerPubKeys[fromId] = fromPub
-                                savePeerPubKeys(context, peerPubKeys)
+                                saveStringMap(context, KEY_PEER_PUBKEYS, peerPubKeys)
                             }
-                            val idx = friends.indexOfFirst { it.id == fromId }
-                            if (idx >= 0) {
-                                friends[idx] = friends[idx].copy(
-                                    lastMessage = "E2EE鍵交換完了・相互追加済み",
-                                    lastTime = nowTimeString()
-                                )
-                            } else {
-                                friends.add(
-                                    0,
-                                    FriendItem(fromId, fromName, "E2EE鍵交換完了・相互追加済み", nowTimeString(), 0, false)
-                                )
-                            }
-                            if (!authTokens.containsKey(fromId)) {
-                                authTokens[fromId] = generateAuthToken()
-                                saveAuthTokens(context, authTokens)
-                            }
+                            upsertFriend(friends, fromId, fromName, "E2EE鍵交換完了・相互追加済み", verifiedQr = false)
+                            ensureAuthToken(context, authTokens, fromId)
                             changed = true
                         }
                         "img_e2ee" -> {
-                            val senderFriend = friends.firstOrNull { it.id == fromId }
-                            if (senderFriend == null || !senderFriend.verifiedQr) {
-                                return@forEach
-                            }
+                            val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
+                            if (!senderFriend.verifiedQr) return@forEach
                             val peerPub = peerPubKeys[fromId]
                             val iv = json.optString("iv", "")
                             val ct = json.optString("ct", "")
@@ -1026,44 +902,23 @@ private fun PrimaApp(
                             } else {
                                 null
                             }
-                            val timeStr = nowTimeString()
-                            val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
                             if (decBytes != null) {
                                 val saved = if (savePhotosEnabled) saveJpegToGallery(context, decBytes) else false
                                 val label = if (saved) "写真（保存済み）" else "写真（保存なし）"
-                                val imgB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
-                                thread.add(ChatMessage(label, false, timeStr, imageB64 = imgB64))
-                                messagesVersion += 1
-                                val idx = friends.indexOfFirst { it.id == fromId }
-                                val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
-                                if (idx >= 0) {
-                                    val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
-                                    friends[idx] = friends[idx].copy(
-                                        lastMessage = "[写真]",
-                                        lastTime = timeStr,
-                                        unread = unread
-                                    )
-                                }
-                                if (activeChatFriendId != fromId) {
-                                    showLocalNotification(
-                                        context,
-                                        senderName,
-                                        "写真が届きました",
-                                        fromId.hashCode(),
-                                        notifPreviewEnabled
-                                    )
-                                }
+                                appendIncomingMessage(
+                                    fromId = fromId,
+                                    text = label,
+                                    previewLabel = "[写真]",
+                                    imageB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
+                                )
                             } else {
-                                thread.add(ChatMessage("[写真復号不可：鍵不一致または未交換]", false, timeStr))
-                                messagesVersion += 1
+                                appendIncomingMessage(fromId, "[写真復号不可：鍵不一致または未交換]", "[写真]")
                             }
                             changed = true
                         }
                         "msg_e2ee" -> {
-                            val senderFriend = friends.firstOrNull { it.id == fromId }
-                            if (senderFriend == null || !senderFriend.verifiedQr) {
-                                return@forEach
-                            }
+                            val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
+                            if (!senderFriend.verifiedQr) return@forEach
                             val peerPub = peerPubKeys[fromId]
                             val iv = json.optString("iv", "")
                             val ct = json.optString("ct", "")
@@ -1072,39 +927,13 @@ private fun PrimaApp(
                             } else {
                                 "[復号不可：公開鍵未交換]"
                             }
-                            val timeStr = nowTimeString()
-                            val thread = messagesByFriend.getOrPut(fromId) { mutableListOf() }
-                            thread.add(ChatMessage(text, false, timeStr))
-                            messagesVersion += 1
-                            val idx = friends.indexOfFirst { it.id == fromId }
-                            val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
-                            if (idx >= 0) {
-                                val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
-                                friends[idx] = friends[idx].copy(
-                                    lastMessage = text,
-                                    lastTime = timeStr,
-                                    unread = unread
-                                )
-                            }
-                            if (activeChatFriendId != fromId) {
-                                showLocalNotification(
-                                    context,
-                                    senderName,
-                                    text,
-                                    fromId.hashCode(),
-                                    notifPreviewEnabled
-                                )
-                            }
+                            appendIncomingMessage(fromId, text, text)
                             changed = true
                         }
-                        "msg" -> {
-                            // フェイルクローズ：平文フォールバックパケットは破棄
-                        }
+                        "msg" -> Unit // フェイルクローズ：平文フォールバック破棄
                     }
                 }
-                if (changed) {
-                    saveState(context, friends, messagesByFriend, pendingRequests)
-                }
+                if (changed) saveState(context, friends, messagesByFriend, pendingRequests)
             }
             delay(3000)
         }
@@ -1113,10 +942,12 @@ private fun PrimaApp(
     val activeFriend = friends.firstOrNull { it.id == activeChatFriendId }
 
     if (activeFriend != null) {
-        BackHandler {
+        val closeChat = {
             activeChatFriendId = null
             currentTab = MainTab.TALKS
         }
+        BackHandler(onBack = closeChat)
+
         val threadSnapshot = remember(activeFriend.id, messagesVersion) {
             messagesByFriend[activeFriend.id].orEmpty().toList()
         }
@@ -1125,79 +956,53 @@ private fun PrimaApp(
         ) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
             if (!activeFriend.verifiedQr) {
-                scope.launch { snackbarHostState.showSnackbar("相互QRスキャン完了後に送信できます") }
+                scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
                 return@rememberLauncherForActivityResult
             }
             val peerPub = peerPubKeys[activeFriend.id] ?: return@rememberLauncherForActivityResult
             val jpegBytes = compressUriToJpegBytes(context, uri) ?: return@rememberLauncherForActivityResult
             val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes) ?: return@rememberLauncherForActivityResult
-            val timeStr = nowTimeString()
-            val imgB64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-            val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
-            thread.add(ChatMessage("写真（保存なし）", true, timeStr, imageB64 = imgB64))
-            messagesVersion += 1
-            val idx = friends.indexOfFirst { it.id == activeFriend.id }
-            if (idx >= 0) {
-                friends[idx] = friends[idx].copy(lastMessage = "[写真]", lastTime = timeStr, unread = 0)
-            }
-            saveState(context, friends, messagesByFriend, pendingRequests)
-
-            val packet = JSONObject().apply {
-                put("type", "img_e2ee")
-                put("fromId", myInviteCode)
-                put("iv", enc.optString("iv", ""))
-                put("ct", enc.optString("ct", ""))
-            }
-            sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
+            appendOutgoingMessage(
+                friendId = activeFriend.id,
+                text = "写真（保存なし）",
+                previewLabel = "[写真]",
+                imageB64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP),
+                packet = JSONObject().apply {
+                    put("type", "img_e2ee")
+                    put("fromId", myInviteCode)
+                    put("iv", enc.optString("iv", ""))
+                    put("ct", enc.optString("ct", ""))
+                }
+            )
         }
 
         ChatRoomScreen(
             friend = activeFriend,
             messages = threadSnapshot,
-            onBack = {
-                activeChatFriendId = null
-                currentTab = MainTab.TALKS
-            },
+            onBack = closeChat,
             onPickImage = {
                 photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
             onSend = { text ->
                 val trimmed = text.trim()
-                if (trimmed.isNotEmpty()) {
-                    if (!activeFriend.verifiedQr) {
-                        scope.launch { snackbarHostState.showSnackbar("相互QRスキャン完了後に送信できます") }
-                        return@ChatRoomScreen
-                    }
-                    val peerPub = peerPubKeys[activeFriend.id]
-                    val enc = if (!peerPub.isNullOrBlank()) {
-                        encryptForPeer(myPrivateKey, peerPub, trimmed)
-                    } else {
-                        null
-                    }
-                    if (enc != null) {
-                        val timeStr = nowTimeString()
-                        val thread = messagesByFriend.getOrPut(activeFriend.id) { mutableListOf() }
-                        thread.add(ChatMessage(trimmed, true, timeStr))
-                        messagesVersion += 1
-                        val idx = friends.indexOfFirst { it.id == activeFriend.id }
-                        if (idx >= 0) {
-                            friends[idx] = friends[idx].copy(
-                                lastMessage = trimmed,
-                                lastTime = timeStr,
-                                unread = 0
-                            )
-                        }
-                        saveState(context, friends, messagesByFriend, pendingRequests)
-
-                        val packet = JSONObject().apply {
-                            put("type", "msg_e2ee")
-                            put("fromId", myInviteCode)
-                            put("iv", enc.optString("iv", ""))
-                            put("ct", enc.optString("ct", ""))
-                        }
-                        sendRelayPacket(activeFriend.id, packet) { /* 送信完了 */ }
-                    }
+                if (trimmed.isEmpty()) return@ChatRoomScreen
+                if (!activeFriend.verifiedQr) {
+                    scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
+                    return@ChatRoomScreen
                 }
+                val peerPub = peerPubKeys[activeFriend.id] ?: return@ChatRoomScreen
+                val enc = encryptForPeer(myPrivateKey, peerPub, trimmed) ?: return@ChatRoomScreen
+                appendOutgoingMessage(
+                    friendId = activeFriend.id,
+                    text = trimmed,
+                    previewLabel = trimmed,
+                    packet = JSONObject().apply {
+                        put("type", "msg_e2ee")
+                        put("fromId", myInviteCode)
+                        put("iv", enc.optString("iv", ""))
+                        put("ct", enc.optString("ct", ""))
+                    }
+                )
             }
         )
     } else {
@@ -1205,23 +1010,12 @@ private fun PrimaApp(
             containerColor = BgDark,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = {
-                SnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier.navigationBarsPadding()
-                )
+                SnackbarHost(hostState = snackbarHostState, modifier = Modifier.navigationBarsPadding())
             },
             topBar = {
-                Surface(
-                    color = SurfaceDark,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                ) {
+                Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(56.dp)
-                            .padding(horizontal = 16.dp),
+                        modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -1232,155 +1026,70 @@ private fun PrimaApp(
                             color = TextPrimary
                         )
                         if (currentTab == MainTab.FRIENDS) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(
-                                    onClick = {
-                                        imageQrPicker.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
-                                    }
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Image,
-                                        contentDescription = "画像からQR読込",
-                                        tint = AccentTeal
-                                    )
-                                }
-                                IconButton(onClick = { showAddSheet = true }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Add,
-                                        contentDescription = "友達追加",
-                                        tint = AccentTeal
-                                    )
-                                }
+                            IconButton(onClick = { showAddSheet = true }) {
+                                Icon(Icons.Default.Add, contentDescription = "友達追加", tint = AccentTeal)
                             }
                         }
                     }
                 }
             },
             bottomBar = {
-                Surface(
-                    color = SurfaceDark,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                ) {
+                Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
                     Column {
                         HorizontalDivider(color = Color(0xFF2B343F), thickness = 1.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(60.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TabItem(
-                                modifier = Modifier.weight(1f),
-                                label = "友達",
-                                selected = currentTab == MainTab.FRIENDS,
-                                icon = { tint ->
-                                    Icon(
-                                        imageVector = Icons.Default.People,
-                                        contentDescription = null,
-                                        tint = tint
-                                    )
-                                },
-                                onClick = { currentTab = MainTab.FRIENDS }
-                            )
-                            TabItem(
-                                modifier = Modifier.weight(1f),
-                                label = "トークルーム",
-                                selected = currentTab == MainTab.TALKS,
-                                icon = { tint ->
-                                    Icon(
-                                        imageVector = Icons.Default.ChatBubble,
-                                        contentDescription = null,
-                                        tint = tint
-                                    )
-                                },
-                                onClick = { currentTab = MainTab.TALKS }
-                            )
-                            TabItem(
-                                modifier = Modifier.weight(1f),
-                                label = "設定",
-                                selected = currentTab == MainTab.SETTINGS,
-                                icon = { tint ->
-                                    Icon(
-                                        imageVector = Icons.Default.Settings,
-                                        contentDescription = null,
-                                        tint = tint
-                                    )
-                                },
-                                onClick = { currentTab = MainTab.SETTINGS }
-                            )
+                        Row(modifier = Modifier.fillMaxWidth().height(60.dp), verticalAlignment = Alignment.CenterVertically) {
+                            TabItem(Modifier.weight(1f), "友達", currentTab == MainTab.FRIENDS, { Icon(Icons.Default.People, null, tint = it) }) { currentTab = MainTab.FRIENDS }
+                            TabItem(Modifier.weight(1f), "トークルーム", currentTab == MainTab.TALKS, { Icon(Icons.Default.ChatBubble, null, tint = it) }) { currentTab = MainTab.TALKS }
+                            TabItem(Modifier.weight(1f), "設定", currentTab == MainTab.SETTINGS, { Icon(Icons.Default.Settings, null, tint = it) }) { currentTab = MainTab.SETTINGS }
                         }
                     }
                 }
             }
         ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
+            Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                val openChat: (FriendItem) -> Unit = { friend ->
+                    val idx = friends.indexOfFirst { it.id == friend.id }
+                    if (idx >= 0) {
+                        friends[idx] = friends[idx].copy(unread = 0)
+                        saveState(context, friends, messagesByFriend, pendingRequests)
+                    }
+                    activeChatFriendId = friend.id
+                }
                 when (currentTab) {
                     MainTab.FRIENDS -> FriendsTab(
                         friends = friends,
                         pendingRequests = pendingRequests,
                         onApprove = { req ->
                             val existingPub = peerPubKeys[req.fromId]
+                            pendingRequests.removeAll { it.fromId == req.fromId }
                             if (!existingPub.isNullOrBlank() && req.fromPubKey.isNotBlank() && existingPub != req.fromPubKey) {
-                                pendingRequests.removeAll { it.fromId == req.fromId }
                                 saveState(context, friends, messagesByFriend, pendingRequests)
                                 return@FriendsTab
                             }
-                            pendingRequests.removeAll { it.fromId == req.fromId }
                             if (req.fromPubKey.isNotBlank()) {
                                 peerPubKeys[req.fromId] = req.fromPubKey
-                                savePeerPubKeys(context, peerPubKeys)
+                                saveStringMap(context, KEY_PEER_PUBKEYS, peerPubKeys)
                             }
-                            if (friends.none { it.id == req.fromId }) {
-                                friends.add(
-                                    0,
-                                    FriendItem(req.fromId, req.fromName, "E2EE鍵交換完了・相互追加済み", nowTimeString(), 0, false)
-                                )
-                            }
-                            if (!authTokens.containsKey(req.fromId)) {
-                                authTokens[req.fromId] = generateAuthToken()
-                                saveAuthTokens(context, authTokens)
-                            }
+                            upsertFriend(friends, req.fromId, req.fromName, "E2EE鍵交換完了・相互追加済み", verifiedQr = false)
+                            ensureAuthToken(context, authTokens, req.fromId)
                             saveState(context, friends, messagesByFriend, pendingRequests)
-                            val acceptPacket = JSONObject().apply {
-                                put("type", "friend_accept")
-                                put("fromId", myInviteCode)
-                                put("fromName", "Friend-${myInviteCode.takeLast(4)}")
-                                put("pubKey", myPublicKeyB64)
-                            }
-                            sendRelayPacket(req.fromId, acceptPacket) { /* 承認返信完了 */ }
+                            sendRelayPacket(
+                                req.fromId,
+                                JSONObject().apply {
+                                    put("type", "friend_accept")
+                                    put("fromId", myInviteCode)
+                                    put("fromName", "Friend-${myInviteCode.takeLast(4)}")
+                                    put("pubKey", myPublicKeyB64)
+                                }
+                            )
                         },
                         onReject = { req ->
                             pendingRequests.removeAll { it.fromId == req.fromId }
                             saveState(context, friends, messagesByFriend, pendingRequests)
                         },
-                        onOpenChat = { friend ->
-                            val idx = friends.indexOfFirst { it.id == friend.id }
-                            if (idx >= 0) {
-                                friends[idx] = friends[idx].copy(unread = 0)
-                                saveState(context, friends, messagesByFriend, pendingRequests)
-                            }
-                            activeChatFriendId = friend.id
-                        }
+                        onOpenChat = openChat
                     )
-                    MainTab.TALKS -> TalksTab(
-                        friends = friends,
-                        onOpenChat = { friend ->
-                            val idx = friends.indexOfFirst { it.id == friend.id }
-                            if (idx >= 0) {
-                                friends[idx] = friends[idx].copy(unread = 0)
-                                saveState(context, friends, messagesByFriend, pendingRequests)
-                            }
-                            activeChatFriendId = friend.id
-                        }
-                    )
+                    MainTab.TALKS -> TalksTab(friends = friends, onOpenChat = openChat)
                     MainTab.SETTINGS -> SettingsTab(
                         selfId = myInviteCode,
                         verifiedFriendCount = friends.count { it.verifiedQr },
@@ -1395,8 +1104,8 @@ private fun PrimaApp(
                             prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
                         },
                         onCopyId = {
-                            val cm = context.getSystemService(ClipboardManager::class.java)
-                            cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
                         },
                         onShowQr = { showQrDialog = true }
                     )
@@ -1416,32 +1125,20 @@ private fun PrimaApp(
             contentColor = TextPrimary
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
-                    .imePadding()
-                    .navigationBarsPadding(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp).imePadding().navigationBarsPadding(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "相手を追加（共有／貼付）",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("相手を追加（純正カメラ読取→貼付）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     TextButton(
                         onClick = {
-                            val cm = context.getSystemService(ClipboardManager::class.java)
-                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                            val clip = context.getSystemService(ClipboardManager::class.java)
+                                ?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                             pasteCode = clip
                             statusMsg = null
                         }
                     ) {
-                        Icon(Icons.Default.ContentPaste, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.ContentPaste, null, tint = AccentTeal, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("貼付", color = AccentTeal)
                     }
@@ -1452,32 +1149,18 @@ private fun PrimaApp(
                     label = { Text("表示名（任意）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AccentTeal,
-                        unfocusedBorderColor = Color(0xFF394452)
-                    )
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = AccentTeal, unfocusedBorderColor = Color(0xFF394452))
                 )
                 OutlinedTextField(
                     value = pasteCode,
-                    onValueChange = {
-                        pasteCode = it
-                        statusMsg = null
-                    },
+                    onValueChange = { pasteCode = it; statusMsg = null },
                     label = { Text("PRIMA:1:... または KR-... を貼り付け") },
-                    singleLine = false,
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AccentTeal,
-                        unfocusedBorderColor = Color(0xFF394452)
-                    )
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = AccentTeal, unfocusedBorderColor = Color(0xFF394452))
                 )
                 if (statusMsg != null) {
-                    Text(
-                        text = statusMsg.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AccentTeal
-                    )
+                    Text(statusMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = AccentTeal)
                 }
                 Button(
                     onClick = {
@@ -1491,34 +1174,26 @@ private fun PrimaApp(
                             }
                             return@Button
                         }
-
                         val code = normalizeId(pasteCode)
                         when {
                             code.isEmpty() -> statusMsg = "PRIMA:1:... または ID を貼り付けてください"
                             code == myInviteCode -> statusMsg = "自分のIDは追加できません"
                             !isValidRelayId(code) -> statusMsg = "形式が正しくありません（PRIMA:1:... または KR-...）"
-                            friends.any { friend -> friend.id == code } ->
-                                statusMsg = "すでに登録済みです（上書きしません）"
+                            friends.any { it.id == code } -> statusMsg = "すでに登録済みです（上書きしません）"
                             else -> {
                                 val display = tempName.trim().ifEmpty { "Friend-${code.takeLast(4)}" }
-                                if (!authTokens.containsKey(code)) {
-                                    authTokens[code] = generateAuthToken()
-                                    saveAuthTokens(context, authTokens)
-                                }
-                                val updated = friends.toMutableList().apply {
-                                    add(0, FriendItem(code, display, "申請中（相手の承認待ち）", nowTimeString(), 0, false))
-                                }
-                                friends.clear()
-                                friends.addAll(updated)
+                                ensureAuthToken(context, authTokens, code)
+                                upsertFriend(friends, code, display, "申請中（相手の承認待ち）", verifiedQr = false)
                                 saveState(context, friends, messagesByFriend, pendingRequests)
-
-                                val reqPacket = JSONObject().apply {
-                                    put("type", "friend_request")
-                                    put("fromId", myInviteCode)
-                                    put("fromName", "Friend-${myInviteCode.takeLast(4)}")
-                                    put("pubKey", myPublicKeyB64)
-                                }
-                                sendRelayPacket(code, reqPacket) { /* オフライン時は一覧に残る */ }
+                                sendRelayPacket(
+                                    code,
+                                    JSONObject().apply {
+                                        put("type", "friend_request")
+                                        put("fromId", myInviteCode)
+                                        put("fromName", "Friend-${myInviteCode.takeLast(4)}")
+                                        put("pubKey", myPublicKeyB64)
+                                    }
+                                )
                                 showAddSheet = false
                             }
                         }
@@ -1536,37 +1211,21 @@ private fun PrimaApp(
     if (showQrDialog) {
         val qrBitmap = remember(myQrPayload) { generateQrBitmap(myQrPayload, 640) }
         Dialog(onDismissRequest = { showQrDialog = false }) {
-            Surface(
-                color = SurfaceDark,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            Surface(color = SurfaceDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text("自分のQRコード", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                    Text("純正カメラで読み取り → 共有でPRIMAへ送信", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    Text("相手の純正カメラで読み取り → コピーしてPRIMAに貼付", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                     if (qrBitmap != null) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.White)
-                                .padding(14.dp)
-                        ) {
-                            Image(
-                                bitmap = qrBitmap.asImageBitmap(),
-                                contentDescription = "自分のQRコード",
-                                modifier = Modifier.size(260.dp)
-                            )
+                        Box(modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(Color.White).padding(14.dp)) {
+                            Image(bitmap = qrBitmap.asImageBitmap(), contentDescription = "自分のQRコード", modifier = Modifier.size(260.dp))
                         }
                     }
                     Text(myInviteCode, style = MaterialTheme.typography.labelMedium, color = AccentTeal)
-                    Button(
-                        onClick = { showQrDialog = false },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
-                    ) {
+                    Button(onClick = { showQrDialog = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)) {
                         Text("閉じる")
                     }
                 }
@@ -1590,42 +1249,24 @@ private fun PrimaApp(
                 Button(
                     onClick = {
                         val existingPub = peerPubKeys[candidate.id]
+                        scannedCandidate = null
                         if (!existingPub.isNullOrBlank() && existingPub != candidate.pubKeyB64) {
-                            scannedCandidate = null
                             scope.launch { snackbarHostState.showSnackbar("登録済みの公開鍵と一致しません") }
                             return@Button
                         }
                         peerPubKeys[candidate.id] = candidate.pubKeyB64
-                        savePeerPubKeys(context, peerPubKeys)
-                        if (!authTokens.containsKey(candidate.id)) {
-                            authTokens[candidate.id] = generateAuthToken()
-                            saveAuthTokens(context, authTokens)
-                        }
-                        val defaultName = "Friend-${candidate.id.takeLast(4)}"
-                        val idx = friends.indexOfFirst { it.id == candidate.id }
-                        if (idx >= 0) {
-                            friends[idx] = friends[idx].copy(
-                                verifiedQr = true,
-                                lastMessage = "QR確認済（相手側も確認待ち）",
-                                lastTime = nowTimeString()
-                            )
-                        } else {
-                            friends.add(
-                                0,
-                                FriendItem(
-                                    id = candidate.id,
-                                    name = defaultName,
-                                    lastMessage = "QR確認済（相手側も確認待ち）",
-                                    lastTime = nowTimeString(),
-                                    unread = 0,
-                                    verifiedQr = true
-                                )
-                            )
-                        }
+                        saveStringMap(context, KEY_PEER_PUBKEYS, peerPubKeys)
+                        ensureAuthToken(context, authTokens, candidate.id)
+                        upsertFriend(
+                            friends = friends,
+                            id = candidate.id,
+                            name = "Friend-${candidate.id.takeLast(4)}",
+                            lastMessage = "QR確認済（相手側も確認待ち）",
+                            verifiedQr = true
+                        )
                         pendingRequests.removeAll { it.fromId == candidate.id }
                         saveState(context, friends, messagesByFriend, pendingRequests)
-                        scannedCandidate = null
-                        scope.launch { snackbarHostState.showSnackbar("BのQRを確認済みにしました（相手側もスキャン待ち）") }
+                        scope.launch { snackbarHostState.showSnackbar("QRを確認済みにしました（相手側もスキャン待ち）") }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
                 ) {
@@ -1633,9 +1274,7 @@ private fun PrimaApp(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { scannedCandidate = null }) {
-                    Text("キャンセル", color = TextMuted)
-                }
+                TextButton(onClick = { scannedCandidate = null }) { Text("キャンセル", color = TextMuted) }
             }
         )
     }
@@ -1651,9 +1290,7 @@ private fun TabItem(
 ) {
     val tint = if (selected) AccentTeal else TextMuted
     Column(
-        modifier = modifier
-            .clickable(onClick = onClick)
-            .padding(vertical = 6.dp),
+        modifier = modifier.clickable(onClick = onClick).padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -1678,10 +1315,7 @@ private fun FriendsTab(
     onReject: (PendingRequest) -> Unit,
     onOpenChat: (FriendItem) -> Unit
 ) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 8.dp)
-    ) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         if (pendingRequests.isNotEmpty()) {
             item {
                 Text(
@@ -1696,16 +1330,9 @@ private fun FriendsTab(
                     color = SurfaceDark,
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.4f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                         AvatarCircle(name = req.fromName)
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
@@ -1717,17 +1344,13 @@ private fun FriendsTab(
                             onClick = { onApprove(req) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
-                        ) {
-                            Text("承認", style = MaterialTheme.typography.labelMedium)
-                        }
+                        ) { Text("承認", style = MaterialTheme.typography.labelMedium) }
                         Spacer(Modifier.width(6.dp))
                         Button(
                             onClick = { onReject(req) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = BubblePeer, contentColor = TextPrimary)
-                        ) {
-                            Text("拒否", style = MaterialTheme.typography.labelMedium)
-                        }
+                        ) { Text("拒否", style = MaterialTheme.typography.labelMedium) }
                     }
                 }
             }
@@ -1738,10 +1361,7 @@ private fun FriendsTab(
         }
         items(friends, key = { it.id }) { friend ->
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onOpenChat(friend) }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().clickable { onOpenChat(friend) }.padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AvatarCircle(name = friend.name)
@@ -1763,38 +1383,22 @@ private fun FriendsTab(
 }
 
 @Composable
-private fun TalksTab(
-    friends: List<FriendItem>,
-    onOpenChat: (FriendItem) -> Unit
-) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 8.dp)
-    ) {
+private fun TalksTab(friends: List<FriendItem>, onOpenChat: (FriendItem) -> Unit) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         items(friends, key = { it.id }) { friend ->
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onOpenChat(friend) }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().clickable { onOpenChat(friend) }.padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AvatarCircle(name = friend.name)
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
                         Text(friend.lastTime, style = MaterialTheme.typography.labelSmall, color = TextMuted)
                     }
                     Spacer(Modifier.height(2.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = friend.lastMessage,
                             style = MaterialTheme.typography.bodyMedium,
@@ -1805,18 +1409,8 @@ private fun TalksTab(
                         )
                         if (friend.unread > 0) {
                             Spacer(Modifier.width(8.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(AccentTeal)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = friend.unread.toString(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = BgDark,
-                                    fontWeight = FontWeight.Bold
-                                )
+                            Box(modifier = Modifier.clip(CircleShape).background(AccentTeal).padding(horizontal = 7.dp, vertical = 2.dp)) {
+                                Text(friend.unread.toString(), style = MaterialTheme.typography.labelSmall, color = BgDark, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -1840,36 +1434,22 @@ private fun SettingsTab(
 ) {
     var copiedNotice by remember { mutableStateOf(false) }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 12.dp)
-    ) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp)) {
         item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("自分の端末ID（初回固定・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
                 Text(selfId, style = MaterialTheme.typography.bodyMedium, color = AccentTeal)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = {
-                            onCopyId()
-                            copiedNotice = true
-                        },
+                        onClick = { onCopyId(); copiedNotice = true },
                         colors = ButtonDefaults.buttonColors(containerColor = BubblePeer, contentColor = TextPrimary)
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(if (copiedNotice) "コピー済み" else "コピー")
                     }
-                    OutlinedButton(
-                        onClick = onShowQr,
-                        border = BorderStroke(1.dp, AccentTeal)
-                    ) {
-                        Icon(Icons.Default.QrCode2, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp))
+                    OutlinedButton(onClick = onShowQr, border = BorderStroke(1.dp, AccentTeal)) {
+                        Icon(Icons.Default.QrCode2, null, tint = AccentTeal, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("QRを表示", color = AccentTeal)
                     }
@@ -1878,57 +1458,27 @@ private fun SettingsTab(
             HorizontalDivider(color = Color(0xFF1F2730))
         }
         item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("受信写真を端末に保存", color = TextPrimary, fontWeight = FontWeight.Medium)
-                    Text(
-                        text = if (savePhotosEnabled) "ON（Pictures/PRIMA に保存）" else "OFF（アプリ内表示のみ）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
+                    Text(if (savePhotosEnabled) "ON（Pictures/PRIMA に保存）" else "OFF（アプリ内表示のみ）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                 }
-                Switch(
-                    checked = savePhotosEnabled,
-                    onCheckedChange = onToggleSavePhotos
-                )
+                Switch(checked = savePhotosEnabled, onCheckedChange = onToggleSavePhotos)
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
         item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("通知プレビューを表示", color = TextPrimary, fontWeight = FontWeight.Medium)
-                    Text(
-                        text = if (notifPreviewEnabled) "ON（送信者名と本文を表示）" else "OFF（内容を隠す）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
+                    Text(if (notifPreviewEnabled) "ON（送信者名と本文を表示）" else "OFF（内容を隠す）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                 }
-                Switch(
-                    checked = notifPreviewEnabled,
-                    onCheckedChange = onToggleNotifPreview
-                )
+                Switch(checked = notifPreviewEnabled, onCheckedChange = onToggleNotifPreview)
             }
             HorizontalDivider(color = Color(0xFF1F2730))
         }
         item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-            ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(2.dp))
                 Text("リレー通信: $RELAY_BASE_URL（E2EE・写真・通知対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
@@ -1950,35 +1500,16 @@ private fun ChatRoomScreen(
     val listState = rememberLazyListState()
 
     LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
-        }
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
     }
 
     Scaffold(
         containerColor = BgDark,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            Surface(
-                color = SurfaceDark,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "戻る",
-                            tint = TextPrimary
-                        )
-                    }
+            Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
+                Row(modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "戻る", tint = TextPrimary) }
                     AvatarCircle(name = friend.name)
                     Spacer(Modifier.width(10.dp))
                     Column {
@@ -1989,26 +1520,9 @@ private fun ChatRoomScreen(
             }
         },
         bottomBar = {
-            Surface(
-                color = SurfaceDark,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onPickImage) {
-                        Icon(
-                            imageVector = Icons.Default.Image,
-                            contentDescription = "写真送信",
-                            tint = AccentTeal
-                        )
-                    }
+            Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onPickImage) { Icon(Icons.Default.Image, "写真送信", tint = AccentTeal) }
                     OutlinedTextField(
                         value = draft,
                         onValueChange = { draft = it },
@@ -2025,22 +1539,10 @@ private fun ChatRoomScreen(
                     )
                     Spacer(Modifier.width(6.dp))
                     IconButton(
-                        onClick = {
-                            if (draft.isNotBlank()) {
-                                onSend(draft)
-                                draft = ""
-                            }
-                        },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(AccentTeal)
+                        onClick = { if (draft.isNotBlank()) { onSend(draft); draft = "" } },
+                        modifier = Modifier.size(48.dp).clip(CircleShape).background(AccentTeal)
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "送信",
-                            tint = BgDark
-                        )
+                        Icon(Icons.AutoMirrored.Filled.Send, "送信", tint = BgDark)
                     }
                 }
             }
@@ -2048,25 +1550,17 @@ private fun ChatRoomScreen(
     ) { innerPadding ->
         LazyColumn(
             state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
+            modifier = Modifier.fillMaxSize().padding(innerPadding),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(messages) { msg ->
                 val bitmap = remember(msg.imageB64) { decodeBitmapBase64(msg.imageB64) }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start) {
                     Surface(
                         color = if (msg.isMine) BubbleMine else BubblePeer,
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.padding(
-                            start = if (msg.isMine) 56.dp else 0.dp,
-                            end = if (msg.isMine) 0.dp else 56.dp
-                        )
+                        modifier = Modifier.padding(start = if (msg.isMine) 56.dp else 0.dp, end = if (msg.isMine) 0.dp else 56.dp)
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                             if (bitmap != null) {
@@ -2074,21 +1568,13 @@ private fun ChatRoomScreen(
                                     bitmap = bitmap.asImageBitmap(),
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 240.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp).clip(RoundedCornerShape(10.dp))
                                 )
                                 Spacer(Modifier.height(4.dp))
                             }
                             Text(msg.text, color = TextPrimary)
                             Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = msg.time,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TextMuted,
-                                modifier = Modifier.align(Alignment.End)
-                            )
+                            Text(msg.time, style = MaterialTheme.typography.labelSmall, color = TextMuted, modifier = Modifier.align(Alignment.End))
                         }
                     }
                 }
@@ -2100,13 +1586,7 @@ private fun ChatRoomScreen(
 @Composable
 private fun AvatarCircle(name: String) {
     val initial = name.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-    Box(
-        modifier = Modifier
-            .size(40.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF2B3642)),
-        contentAlignment = Alignment.Center
-    ) {
+    Box(modifier = Modifier.size(40.dp).clip(CircleShape).background(Color(0xFF2B3642)), contentAlignment = Alignment.Center) {
         Text(initial, color = AccentTeal, fontWeight = FontWeight.Bold)
     }
 }
