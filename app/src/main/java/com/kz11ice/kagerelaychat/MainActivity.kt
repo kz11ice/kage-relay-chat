@@ -22,14 +22,15 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Base64
-import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -38,6 +39,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -107,6 +109,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -123,6 +126,8 @@ import com.google.zxing.InvertedLuminanceSource
 import com.google.zxing.LuminanceSource
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.delay
@@ -150,6 +155,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.spec.GCMParameterSpec
@@ -261,13 +267,12 @@ private fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap? {
     }
 }
 
-private fun extractCroppedRotatedYuv(
+private fun extractFullRotatedYuv(
     yBuffer: ByteBuffer,
     width: Int,
     height: Int,
     rowStride: Int,
-    rotationDegrees: Int,
-    cropRatio: Float = 0.72f
+    rotationDegrees: Int
 ): Triple<ByteArray, Int, Int>? {
     if (width <= 0 || height <= 0 || rowStride <= 0) return null
     val copy = ByteArray(yBuffer.remaining())
@@ -280,7 +285,7 @@ private fun extractCroppedRotatedYuv(
         System.arraycopy(copy, srcOffset, fullY, row * width, width)
     }
 
-    val (rotY, rotW, rotH) = when (((rotationDegrees % 360) + 360) % 360) {
+    return when (((rotationDegrees % 360) + 360) % 360) {
         90 -> {
             val out = ByteArray(width * height)
             for (y in 0 until height) {
@@ -312,29 +317,46 @@ private fun extractCroppedRotatedYuv(
         }
         else -> Triple(fullY, width, height)
     }
-
-    val side = (minOf(rotW, rotH) * cropRatio).toInt().coerceAtLeast(120).coerceAtMost(minOf(rotW, rotH))
-    val left = (rotW - side) / 2
-    val top = (rotH - side) / 2
-    val cropped = ByteArray(side * side)
-    for (r in 0 until side) {
-        System.arraycopy(rotY, (top + r) * rotW + left, cropped, r * side, side)
-    }
-    return Triple(cropped, side, side)
 }
 
 private fun decodeQrFromLuminance(source: LuminanceSource, reader: MultiFormatReader): String? {
+    val candidates = listOf(
+        BinaryBitmap(HybridBinarizer(source)),
+        BinaryBitmap(HybridBinarizer(InvertedLuminanceSource(source))),
+        BinaryBitmap(GlobalHistogramBinarizer(source)),
+        BinaryBitmap(GlobalHistogramBinarizer(InvertedLuminanceSource(source)))
+    )
     return try {
-        reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
-    } catch (_: Exception) {
-        try {
-            reader.decodeWithState(BinaryBitmap(HybridBinarizer(InvertedLuminanceSource(source)))).text
-        } catch (_: Exception) {
-            null
+        for (bitmap in candidates) {
+            try {
+                val text = reader.decodeWithState(bitmap).text
+                if (!text.isNullOrBlank()) return text
+            } catch (_: Exception) {
+                // 次の二値化手法へフォールバック
+            }
         }
+        null
     } finally {
         reader.reset()
     }
+}
+
+private fun decodeQrFromBitmap(bitmap: Bitmap): String? {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return null
+    val pixels = IntArray(w * h)
+    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+    val source = RGBLuminanceSource(w, h, pixels)
+    val reader = MultiFormatReader().apply {
+        setHints(
+            mapOf(
+                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                DecodeHintType.TRY_HARDER to true
+            )
+        )
+    }
+    return decodeQrFromLuminance(source, reader)
 }
 
 private fun ensureNotificationChannel(context: Context) {
@@ -1681,6 +1703,32 @@ private fun QrScannerDialog(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var emitted by remember { mutableStateOf(false) }
+    var analyzedFrames by remember { mutableIntStateOf(0) }
+    var cameraRef by remember { mutableStateOf<Camera?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+
+    val imageQrPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null || emitted) return@rememberLauncherForActivityResult
+        scanExecutor.execute {
+            val bmp = try {
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            } catch (_: Exception) {
+                null
+            }
+            val decoded = bmp?.let { decodeQrFromBitmap(it) }
+            bmp?.recycle()
+            if (!decoded.isNullOrBlank()) {
+                mainHandler.post {
+                    if (!emitted) {
+                        emitted = true
+                        onScanned(decoded)
+                    }
+                }
+            }
+        }
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -1705,14 +1753,32 @@ private fun QrScannerDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(320.dp)
+                        .height(340.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color.Black)
+                        .pointerInput(cameraRef, previewViewRef) {
+                            detectTapGestures { offset ->
+                                val cam = cameraRef ?: return@detectTapGestures
+                                val pv = previewViewRef ?: return@detectTapGestures
+                                val factory = pv.meteringPointFactory
+                                val point = factory.createPoint(offset.x, offset.y)
+                                val action = FocusMeteringAction.Builder(
+                                    point,
+                                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                )
+                                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                    .build()
+                                cam.cameraControl.startFocusAndMetering(action)
+                            }
+                        }
                 ) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
-                            val previewView = PreviewView(ctx)
+                            val previewView = PreviewView(ctx).apply {
+                                scaleType = PreviewView.ScaleType.FILL_CENTER
+                            }
+                            previewViewRef = previewView
                             val future = ProcessCameraProvider.getInstance(ctx)
                             future.addListener({
                                 val provider = future.get()
@@ -1720,7 +1786,6 @@ private fun QrScannerDialog(
                                     it.setSurfaceProvider(previewView.surfaceProvider)
                                 }
                                 val analysis = ImageAnalysis.Builder()
-                                    .setTargetResolution(Size(1280, 720))
                                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                     .build()
                                 val reader = MultiFormatReader().apply {
@@ -1739,13 +1804,14 @@ private fun QrScannerDialog(
                                     try {
                                         val yPlane = image.planes[0]
                                         val rotation = image.imageInfo.rotationDegrees
-                                        val extracted = extractCroppedRotatedYuv(
+                                        val extracted = extractFullRotatedYuv(
                                             yBuffer = yPlane.buffer,
                                             width = image.width,
                                             height = image.height,
                                             rowStride = yPlane.rowStride,
                                             rotationDegrees = rotation
                                         )
+                                        mainHandler.post { analyzedFrames += 1 }
                                         if (extracted != null) {
                                             val (data, w, h) = extracted
                                             val source = PlanarYUVLuminanceSource(data, w, h, 0, 0, w, h, false)
@@ -1764,11 +1830,19 @@ private fun QrScannerDialog(
                                 }
                                 try {
                                     provider.unbindAll()
-                                    provider.bindToLifecycle(
+                                    val camera = provider.bindToLifecycle(
                                         lifecycleOwner,
                                         CameraSelector.DEFAULT_BACK_CAMERA,
                                         preview,
                                         analysis
+                                    )
+                                    cameraRef = camera
+                                    val centerPoint = previewView.meteringPointFactory.createPoint(0.5f, 0.5f)
+                                    camera.cameraControl.startFocusAndMetering(
+                                        FocusMeteringAction.Builder(
+                                            centerPoint,
+                                            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                        ).build()
                                     )
                                 } catch (_: Exception) {
                                     // 初期化失敗時は閉じる操作で復帰
@@ -1778,7 +1852,27 @@ private fun QrScannerDialog(
                         }
                     )
                 }
-                Text("相手のQRコードを枠内に合わせてください", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "タップでAF・解析: ${analyzedFrames}f",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            imageQrPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        border = BorderStroke(1.dp, AccentTeal)
+                    ) {
+                        Text("画像から読込", color = AccentTeal, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
             }
         }
     }
