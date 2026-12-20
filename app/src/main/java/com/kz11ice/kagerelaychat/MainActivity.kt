@@ -206,54 +206,6 @@ private val mainHandler = Handler(Looper.getMainLooper())
 private fun buildPrimaQrPayload(selfId: String, pubKeyB64: String): String =
     "PRIMA:1:$selfId:$pubKeyB64"
 
-private fun normalizeEcPublicKeyBytes(pubKeyB64: String): ByteArray? {
-    return try {
-        val decoded = Base64.decode(pubKeyB64.trim(), Base64.NO_WRAP)
-        val pub = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(decoded))
-        pub.encoded
-    } catch (_: Exception) {
-        null
-    }
-}
-
-private fun computeSafetyNumber(selfPubB64: String, peerPubB64: String?): String {
-    if (peerPubB64.isNullOrBlank()) return "未交換"
-    val selfBytes = normalizeEcPublicKeyBytes(selfPubB64) ?: return "鍵不正"
-    val peerBytes = normalizeEcPublicKeyBytes(peerPubB64) ?: return "鍵不正"
-    val pair = listOf(selfBytes, peerBytes).sortedWith { a, b ->
-        val minLen = minOf(a.size, b.size)
-        var cmp = 0
-        for (i in 0 until minLen) {
-            val ua = a[i].toInt() and 0xFF
-            val ub = b[i].toInt() and 0xFF
-            if (ua != ub) {
-                cmp = ua.compareTo(ub)
-                break
-            }
-        }
-        if (cmp == 0) a.size.compareTo(b.size) else cmp
-    }
-    val digest = MessageDigest.getInstance("SHA-256").apply {
-        update(pair[0])
-        update(pair[1])
-    }.digest()
-    val hex = digest.take(8).joinToString("") { "%02X".format(it) }
-    return hex.chunked(4).joinToString("-")
-}
-
-private fun isKeyPinnedAndValid(
-    peerPubKeys: Map<String, String>,
-    peerId: String,
-    candidatePubB64: String
-): Boolean {
-    if (normalizeEcPublicKeyBytes(candidatePubB64) == null) return false
-    val existing = peerPubKeys[peerId]
-    if (existing.isNullOrBlank()) return true
-    val existingNorm = normalizeEcPublicKeyBytes(existing) ?: return false
-    val candidateNorm = normalizeEcPublicKeyBytes(candidatePubB64) ?: return false
-    return MessageDigest.isEqual(existingNorm, candidateNorm)
-}
-
 private fun parsePrimaQrPayload(raw: String): ParsedPrimaQr? {
     val trimmed = raw.trim()
     val payload = if (trimmed.startsWith("prima://add", ignoreCase = true)) {
@@ -266,7 +218,13 @@ private fun parsePrimaQrPayload(raw: String): ParsedPrimaQr? {
     val id = normalizeId(parts[2])
     val pub = parts[3].trim()
     if (!isValidRelayId(id) || pub.isBlank()) return null
-    return if (normalizeEcPublicKeyBytes(pub) != null) ParsedPrimaQr(id, pub) else null
+    return try {
+        val decoded = Base64.decode(pub, Base64.NO_WRAP)
+        KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(decoded))
+        ParsedPrimaQr(id, pub)
+    } catch (_: Exception) {
+        null
+    }
 }
 
 private fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap? {
@@ -288,11 +246,6 @@ private fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap? {
     }
 }
 
-private fun cancelLocalNotification(context: Context, notifyId: Int) {
-    (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-        .cancel(notifyId)
-}
-
 private fun ensureNotificationChannel(context: Context) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -309,7 +262,6 @@ private fun ensureNotificationChannel(context: Context) {
         ).apply {
             description = "PRIMAの新着メッセージと申請"
             enableVibration(true)
-            setShowBadge(true)
             setSound(soundUri, attrs)
         }
         nm.createNotificationChannel(channel)
@@ -918,7 +870,8 @@ private fun PrimaApp(
                         "friend_request" -> {
                             val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
                             val fromPub = json.optString("pubKey", "")
-                            if (fromPub.isNotBlank() && !isKeyPinnedAndValid(peerPubKeys, fromId, fromPub)) return@forEach
+                            val existingPub = peerPubKeys[fromId]
+                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) return@forEach
                             if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
                                 pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
                                 showLocalNotification(context, "友達申請", "${fromName}から申請が届きました", fromId.hashCode(), notifPreviewEnabled)
@@ -928,7 +881,8 @@ private fun PrimaApp(
                         "friend_accept" -> {
                             val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
                             val fromPub = json.optString("pubKey", "")
-                            if (fromPub.isNotBlank() && !isKeyPinnedAndValid(peerPubKeys, fromId, fromPub)) return@forEach
+                            val existingPub = peerPubKeys[fromId]
+                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) return@forEach
                             if (fromPub.isNotBlank()) {
                                 peerPubKeys[fromId] = fromPub
                                 saveStringMap(context, KEY_PEER_PUBKEYS, peerPubKeys)
@@ -997,9 +951,6 @@ private fun PrimaApp(
         val threadSnapshot = remember(activeFriend.id, messagesVersion) {
             messagesByFriend[activeFriend.id].orEmpty().toList()
         }
-        val activeSafetyNumber = remember(myPublicKeyB64, peerPubKeys[activeFriend.id]) {
-            computeSafetyNumber(myPublicKeyB64, peerPubKeys[activeFriend.id])
-        }
         val photoPicker = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.PickVisualMedia()
         ) { uri ->
@@ -1027,7 +978,6 @@ private fun PrimaApp(
 
         ChatRoomScreen(
             friend = activeFriend,
-            safetyNumber = activeSafetyNumber,
             messages = threadSnapshot,
             onBack = closeChat,
             onPickImage = {
@@ -1098,7 +1048,6 @@ private fun PrimaApp(
         ) { innerPadding ->
             Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                 val openChat: (FriendItem) -> Unit = { friend ->
-                    cancelLocalNotification(context, friend.id.hashCode())
                     val idx = friends.indexOfFirst { it.id == friend.id }
                     if (idx >= 0) {
                         friends[idx] = friends[idx].copy(unread = 0)
@@ -1111,11 +1060,10 @@ private fun PrimaApp(
                         friends = friends,
                         pendingRequests = pendingRequests,
                         onApprove = { req ->
-                            cancelLocalNotification(context, req.fromId.hashCode())
+                            val existingPub = peerPubKeys[req.fromId]
                             pendingRequests.removeAll { it.fromId == req.fromId }
-                            if (req.fromPubKey.isNotBlank() && !isKeyPinnedAndValid(peerPubKeys, req.fromId, req.fromPubKey)) {
+                            if (!existingPub.isNullOrBlank() && req.fromPubKey.isNotBlank() && existingPub != req.fromPubKey) {
                                 saveState(context, friends, messagesByFriend, pendingRequests)
-                                scope.launch { snackbarHostState.showSnackbar("公開鍵の不一致により承認をブロックしました") }
                                 return@FriendsTab
                             }
                             if (req.fromPubKey.isNotBlank()) {
@@ -1136,7 +1084,6 @@ private fun PrimaApp(
                             )
                         },
                         onReject = { req ->
-                            cancelLocalNotification(context, req.fromId.hashCode())
                             pendingRequests.removeAll { it.fromId == req.fromId }
                             saveState(context, friends, messagesByFriend, pendingRequests)
                         },
@@ -1288,9 +1235,6 @@ private fun PrimaApp(
 
     val candidate = scannedCandidate
     if (candidate != null) {
-        val candidateSafety = remember(myPublicKeyB64, candidate.pubKeyB64) {
-            computeSafetyNumber(myPublicKeyB64, candidate.pubKeyB64)
-        }
         AlertDialog(
             onDismissRequest = { scannedCandidate = null },
             containerColor = SurfaceDark,
@@ -1298,16 +1242,15 @@ private fun PrimaApp(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("ID: ${candidate.id}", color = AccentTeal, style = MaterialTheme.typography.bodyMedium)
-                    Text("安全番号: $candidateSafety", color = TextPrimary, style = MaterialTheme.typography.bodySmall)
                     Text("相手側もあなたのQRを読むと相互通信が解禁されます。", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val valid = isKeyPinnedAndValid(peerPubKeys, candidate.id, candidate.pubKeyB64)
+                        val existingPub = peerPubKeys[candidate.id]
                         scannedCandidate = null
-                        if (!valid) {
+                        if (!existingPub.isNullOrBlank() && existingPub != candidate.pubKeyB64) {
                             scope.launch { snackbarHostState.showSnackbar("登録済みの公開鍵と一致しません") }
                             return@Button
                         }
@@ -1548,7 +1491,6 @@ private fun SettingsTab(
 @Composable
 private fun ChatRoomScreen(
     friend: FriendItem,
-    safetyNumber: String,
     messages: List<ChatMessage>,
     onBack: () -> Unit,
     onPickImage: () -> Unit,
@@ -1572,13 +1514,7 @@ private fun ChatRoomScreen(
                     Spacer(Modifier.width(10.dp))
                     Column {
                         Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            text = "${friend.id}  |  鍵: $safetyNumber",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Text(friend.id, style = MaterialTheme.typography.labelSmall, color = TextMuted)
                     }
                 }
             }
