@@ -15,6 +15,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -215,7 +216,14 @@ private fun buildPrimaQrPayload(selfId: String, pubKeyB64: String): String =
     "PRIMA:1:$selfId:$pubKeyB64"
 
 private fun parsePrimaQrPayload(raw: String): ParsedPrimaQr? {
-    val parts = raw.trim().split(":", limit = 4)
+    val trimmed = raw.trim()
+    val payload = if (trimmed.startsWith("prima://add", ignoreCase = true)) {
+        val uri = Uri.parse(trimmed)
+        uri.getQueryParameter("payload")?.trim().orEmpty()
+    } else {
+        trimmed
+    }
+    val parts = payload.split(":", limit = 4)
     if (parts.size != 4) return null
     if (parts[0] != "PRIMA" || parts[1] != "1") return null
     val id = normalizeId(parts[2])
@@ -507,7 +515,7 @@ private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainTex
 private fun decryptFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): String? =
     decryptBytesFromPeer(selfPrivate, peerPubB64, ivB64, ctB64)?.toString(Charsets.UTF_8)
 
-private fun compressUriToJpegBytes(context: Context, uri: android.net.Uri, maxSide: Int = 900, quality: Int = 70): ByteArray? {
+private fun compressUriToJpegBytes(context: Context, uri: Uri, maxSide: Int = 900, quality: Int = 70): ByteArray? {
     return try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -789,17 +797,17 @@ private fun loadState(context: Context): LoadedState? {
 }
 
 class MainActivity : ComponentActivity() {
-    private var sharedTextState by mutableStateOf<String?>(null)
+    private var incomingQrText by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ensureNotificationChannel(this)
-        sharedTextState = extractSharedText(intent)
+        incomingQrText = extractIncomingQrText(intent)
         setContent {
             MaterialTheme(colorScheme = PrimaDarkScheme) {
                 PrimaApp(
-                    sharedText = sharedTextState,
-                    onConsumeSharedText = { sharedTextState = null }
+                    incomingQr = incomingQrText,
+                    onConsumeIncomingQr = { incomingQrText = null }
                 )
             }
         }
@@ -808,21 +816,24 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        sharedTextState = extractSharedText(intent)
+        incomingQrText = extractIncomingQrText(intent)
     }
 
-    private fun extractSharedText(intent: Intent?): String? {
-        if (intent?.action != Intent.ACTION_SEND) return null
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
-        return if (text.isNullOrBlank()) null else text
+    private fun extractIncomingQrText(intent: Intent?): String? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.ifBlank { null }
+            Intent.ACTION_VIEW -> intent.dataString?.trim()?.ifBlank { null }
+            else -> null
+        }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PrimaApp(
-    sharedText: String?,
-    onConsumeSharedText: () -> Unit
+    incomingQr: String?,
+    onConsumeIncomingQr: () -> Unit
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -863,7 +874,6 @@ private fun PrimaApp(
     var showAddSheet by remember { mutableStateOf(false) }
     var showQrDialog by remember { mutableStateOf(false) }
     var scannedCandidate by remember { mutableStateOf<ParsedPrimaQr?>(null) }
-    var copiedNotice by remember { mutableStateOf(false) }
     var messagesVersion by remember { mutableIntStateOf(0) }
 
     val friends = remember {
@@ -892,9 +902,9 @@ private fun PrimaApp(
         }
     }
 
-    LaunchedEffect(sharedText) {
-        val raw = sharedText ?: return@LaunchedEffect
-        onConsumeSharedText()
+    LaunchedEffect(incomingQr) {
+        val raw = incomingQr ?: return@LaunchedEffect
+        onConsumeIncomingQr()
         val parsed = parsePrimaQrPayload(raw)
         if (parsed != null) {
             if (parsed.id == myInviteCode) {
@@ -906,7 +916,7 @@ private fun PrimaApp(
         } else {
             currentTab = MainTab.FRIENDS
             showAddSheet = true
-            snackbarHostState.showSnackbar("共有されたテキストを確認してください")
+            snackbarHostState.showSnackbar("共有内容を確認してください")
         }
     }
 
@@ -1115,7 +1125,7 @@ private fun PrimaApp(
         ) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
             if (!activeFriend.verifiedQr) {
-                scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
+                scope.launch { snackbarHostState.showSnackbar("相互QRスキャン完了後に送信できます") }
                 return@rememberLauncherForActivityResult
             }
             val peerPub = peerPubKeys[activeFriend.id] ?: return@rememberLauncherForActivityResult
@@ -1155,7 +1165,7 @@ private fun PrimaApp(
                 val trimmed = text.trim()
                 if (trimmed.isNotEmpty()) {
                     if (!activeFriend.verifiedQr) {
-                        scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
+                        scope.launch { snackbarHostState.showSnackbar("相互QRスキャン完了後に送信できます") }
                         return@ChatRoomScreen
                     }
                     val peerPub = peerPubKeys[activeFriend.id]
@@ -1236,10 +1246,7 @@ private fun PrimaApp(
                                         tint = AccentTeal
                                     )
                                 }
-                                IconButton(onClick = {
-                                    copiedNotice = false
-                                    showAddSheet = true
-                                }) {
+                                IconButton(onClick = { showAddSheet = true }) {
                                     Icon(
                                         imageVector = Icons.Default.Add,
                                         contentDescription = "友達追加",
@@ -1411,71 +1418,18 @@ private fun PrimaApp(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
                     .imePadding()
                     .navigationBarsPadding(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = "自分の招待コード（初回固定・1アプリ1QR）",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Surface(
-                    color = BgDark,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, Color(0xFF2F3A46)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = myInviteCode,
-                            color = TextPrimary,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    val cm = context.getSystemService(ClipboardManager::class.java)
-                                    cm?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
-                                    copiedNotice = true
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = AccentTeal,
-                                    contentColor = BgDark
-                                )
-                            ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (copiedNotice) "コピー済み" else "コピー")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    showAddSheet = false
-                                    showQrDialog = true
-                                },
-                                border = BorderStroke(1.dp, AccentTeal)
-                            ) {
-                                Icon(Icons.Default.QrCode2, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("QRを表示", color = AccentTeal)
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = Color(0xFF2B343F))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "純正カメラの読取結果 / ID を貼る",
+                        text = "相手を追加（共有／貼付）",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -1572,9 +1526,9 @@ private fun PrimaApp(
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = BubbleMine, contentColor = TextPrimary)
                 ) {
-                    Text("検証して追加 / 申請を送る")
+                    Text("検証して追加")
                 }
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(12.dp))
             }
         }
     }
@@ -1593,7 +1547,7 @@ private fun PrimaApp(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text("自分のQRコード", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                    Text("純正カメラで読み取り → コピーまたは共有で追加", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    Text("純正カメラで読み取り → 共有でPRIMAへ送信", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                     if (qrBitmap != null) {
                         Box(
                             modifier = Modifier
@@ -1629,7 +1583,7 @@ private fun PrimaApp(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("ID: ${candidate.id}", color = AccentTeal, style = MaterialTheme.typography.bodyMedium)
-                    Text("相手側もあなたのQRを読むと相互通信が有効になります。", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                    Text("相手側もあなたのQRを読むと相互通信が解禁されます。", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {
@@ -1652,7 +1606,7 @@ private fun PrimaApp(
                         if (idx >= 0) {
                             friends[idx] = friends[idx].copy(
                                 verifiedQr = true,
-                                lastMessage = "QR検証済み（相手側も確認待ち）",
+                                lastMessage = "QR確認済（相手側も確認待ち）",
                                 lastTime = nowTimeString()
                             )
                         } else {
@@ -1661,7 +1615,7 @@ private fun PrimaApp(
                                 FriendItem(
                                     id = candidate.id,
                                     name = defaultName,
-                                    lastMessage = "QR検証済み（相手側も確認待ち）",
+                                    lastMessage = "QR確認済（相手側も確認待ち）",
                                     lastTime = nowTimeString(),
                                     unread = 0,
                                     verifiedQr = true
@@ -1671,7 +1625,7 @@ private fun PrimaApp(
                         pendingRequests.removeAll { it.fromId == candidate.id }
                         saveState(context, friends, messagesByFriend, pendingRequests)
                         scannedCandidate = null
-                        scope.launch { snackbarHostState.showSnackbar("QR検証済みとして追加しました") }
+                        scope.launch { snackbarHostState.showSnackbar("BのQRを確認済みにしました（相手側もスキャン待ち）") }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
                 ) {
