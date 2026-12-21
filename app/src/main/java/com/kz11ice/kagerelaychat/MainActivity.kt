@@ -296,6 +296,16 @@ private fun isPurgedLocked(context: Context): Boolean =
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .getBoolean(KEY_PURGED_LOCKOUT, false)
 
+private fun cancelNotificationById(context: Context, notifyId: Int) {
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    nm.cancel(notifyId)
+}
+
+private fun cancelAllNotifications(context: Context) {
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    nm.cancelAll()
+}
+
 private fun deleteChildrenRecursively(dir: File?) {
     if (dir == null || !dir.exists()) return
     val children = dir.listFiles() ?: return
@@ -1120,9 +1130,7 @@ private fun executePurgeLockout(
     seenMsgQueue.clear()
     seenMsgSet.clear()
 
-    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.cancelAll()
-
+    cancelAllNotifications(context)
     purgeAppFileCaches(context)
 
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1236,6 +1244,16 @@ private fun PrimaApp(
         }
     }
 
+    LaunchedEffect(activeChatFriendId, friends.size, pendingRequests.size, messagesVersion, lifecycleOwner) {
+        val activeId = activeChatFriendId
+        if (activeId != null) {
+            cancelNotificationById(context, activeId.hashCode())
+        }
+        if (friends.none { it.unread > 0 } && pendingRequests.isEmpty()) {
+            cancelAllNotifications(context)
+        }
+    }
+
     fun appendIncomingMessage(
         msgId: String,
         fromId: String,
@@ -1276,6 +1294,8 @@ private fun PrimaApp(
         }
         if (activeChatFriendId != fromId) {
             showLocalNotification(context, senderName, previewLabel, fromId.hashCode(), notifPreviewEnabled)
+        } else {
+            cancelNotificationById(context, fromId.hashCode())
         }
     }
 
@@ -1317,6 +1337,7 @@ private fun PrimaApp(
         if (idx >= 0) {
             friends[idx] = friends[idx].copy(lastMessage = previewLabel, lastTime = timeStr, unread = 0)
         }
+        cancelNotificationById(context, friendId.hashCode())
         saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
         sendRelayPacket(context, friendId, packet)
     }
@@ -1355,6 +1376,9 @@ private fun PrimaApp(
             friends[i] = friends[i].copy(lastMessage = "", unread = 0)
         }
         messagesVersion += 1
+        if (pendingRequests.isEmpty()) {
+            cancelAllNotifications(context)
+        }
         saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
     }
 
@@ -1382,6 +1406,9 @@ private fun PrimaApp(
         val privKey = myPrivateKey ?: return@LaunchedEffect
         val generation = pollGeneration.incrementAndGet()
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (friends.none { it.unread > 0 } && pendingRequests.isEmpty()) {
+                cancelAllNotifications(context)
+            }
             var consecutiveFailures = 0
             while (currentCoroutineContext().isActive && !isPurgedLocked(context)) {
                 val result = pollRelayResult(context, myInviteCode, generation)
@@ -1515,6 +1542,7 @@ private fun PrimaApp(
 
     if (activeFriend != null) {
         val closeChat = {
+            cancelNotificationById(context, activeFriend.id.hashCode())
             activeChatFriendId = null
             currentTab = MainTab.TALKS
         }
@@ -1657,10 +1685,14 @@ private fun PrimaApp(
         ) { innerPadding ->
             Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                 val openChat: (FriendItem) -> Unit = { friend ->
+                    cancelNotificationById(context, friend.id.hashCode())
                     val idx = friends.indexOfFirst { it.id == friend.id }
                     if (idx >= 0) {
                         friends[idx] = friends[idx].copy(unread = 0)
                         saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
+                    }
+                    if (friends.none { it.unread > 0 } && pendingRequests.isEmpty()) {
+                        cancelAllNotifications(context)
                     }
                     activeChatFriendId = friend.id
                 }
@@ -1669,6 +1701,7 @@ private fun PrimaApp(
                         friends = friends,
                         pendingRequests = pendingRequests,
                         onApprove = { req ->
+                            cancelNotificationById(context, req.fromId.hashCode())
                             val existingPub = peerPubKeys[req.fromId]
                             pendingRequests.removeAll { it.fromId == req.fromId }
                             if (!existingPub.isNullOrBlank() && req.fromPubKey.isNotBlank() && existingPub != req.fromPubKey) {
@@ -1695,6 +1728,7 @@ private fun PrimaApp(
                             )
                         },
                         onReject = { req ->
+                            cancelNotificationById(context, req.fromId.hashCode())
                             pendingRequests.removeAll { it.fromId == req.fromId }
                             saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
                         },
@@ -1974,6 +2008,7 @@ private fun PrimaApp(
                             verifiedQr = true
                         )
                         pendingRequests.removeAll { it.fromId == candidate.id }
+                        cancelNotificationById(context, candidate.id.hashCode())
                         saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
                         scope.launch { snackbarHostState.showSnackbar("QRを確認済みにしました（相手側もスキャン待ち）") }
                     },
