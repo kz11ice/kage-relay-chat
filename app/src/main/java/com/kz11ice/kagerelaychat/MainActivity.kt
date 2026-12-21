@@ -30,9 +30,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -98,11 +101,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -114,7 +124,6 @@ import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
@@ -135,6 +144,7 @@ import java.security.spec.ECGenParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import java.text.SimpleDateFormat
+import java.util.Arrays
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -155,6 +165,8 @@ private val BubbleMine = Color(0xFF1E4E68)
 private val BubblePeer = Color(0xFF28313B)
 private val TextPrimary = Color(0xFFE6EDF3)
 private val TextMuted = Color(0xFF9AA7B2)
+private val PurgeTitleRed = Color(0xFFB71C1C)
+private val PurgeBodyRed = Color(0xFFD32F2F)
 
 private const val RELAY_BASE_URL = "https://kage-relay-chat.anonymous-jp1306.workers.dev"
 private const val NOTIF_CHANNEL_ID = "prima_msg_high"
@@ -184,10 +196,13 @@ private data class PendingRequest(
 )
 
 private data class ChatMessage(
+    val msgId: String,
     val text: String,
     val isMine: Boolean,
     val time: String,
-    val imageB64: String? = null
+    val imageB64: String? = null,
+    val dekId: String = "",
+    val imgDekId: String = ""
 )
 
 private data class ParsedPrimaQr(
@@ -213,6 +228,8 @@ private const val KEY_PEER_PUBKEYS = "peer_ec_pubkeys_v1"
 private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
 private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
 private const val KEY_SEEN_MSG_IDS = "seen_msg_ids_v1"
+private const val KEY_DEK_RING = "dek_ring_v1"
+private const val KEY_PURGED_LOCKOUT = "purged_lockout_v1"
 
 private val sendExecutor = Executors.newSingleThreadExecutor()
 private val pollExecutor = Executors.newSingleThreadExecutor()
@@ -236,6 +253,88 @@ private fun nextPollDelayMs(consecutiveFailures: Int): Long = when {
 }
 
 private fun newMsgId(): String = UUID.randomUUID().toString()
+
+private fun isPurgedLocked(context: Context): Boolean =
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getBoolean(KEY_PURGED_LOCKOUT, false)
+
+private fun loadDekRing(context: Context): MutableMap<String, ByteArray> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_DEK_RING, null) ?: return mutableMapOf()
+    return try {
+        val obj = JSONObject(raw)
+        val out = mutableMapOf<String, ByteArray>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val b64 = obj.optString(k, "")
+            if (b64.isNotBlank()) {
+                out[k] = Base64.decode(b64, Base64.NO_WRAP)
+            }
+        }
+        out
+    } catch (_: Exception) {
+        mutableMapOf()
+    }
+}
+
+private fun saveDekRing(context: Context, ring: Map<String, ByteArray>) {
+    val obj = JSONObject()
+    ring.forEach { (k, bytes) ->
+        obj.put(k, Base64.encodeToString(bytes, Base64.NO_WRAP))
+    }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_DEK_RING, obj.toString())
+        .apply()
+}
+
+private fun createDek(context: Context, ring: MutableMap<String, ByteArray>): Pair<String, ByteArray> {
+    val id = UUID.randomUUID().toString()
+    val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+    ring[id] = key
+    saveDekRing(context, ring)
+    return id to key
+}
+
+private fun shredDek(context: Context, ring: MutableMap<String, ByteArray>, dekId: String) {
+    if (dekId.isBlank()) return
+    ring.remove(dekId)?.let { Arrays.fill(it, 0.toByte()) }
+    saveDekRing(context, ring)
+}
+
+private fun shredAllDeks(context: Context, ring: MutableMap<String, ByteArray>) {
+    ring.values.forEach { Arrays.fill(it, 0.toByte()) }
+    ring.clear()
+    saveDekRing(context, ring)
+}
+
+private fun encryptWithDek(dekBytes: ByteArray, plainBytes: ByteArray): Pair<String, String>? {
+    return try {
+        val key = SecretKeySpec(dekBytes, "AES")
+        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        val ct = cipher.doFinal(plainBytes)
+        Base64.encodeToString(iv, Base64.NO_WRAP) to Base64.encodeToString(ct, Base64.NO_WRAP)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun decryptWithDek(dekBytes: ByteArray?, ivB64: String, ctB64: String): ByteArray? {
+    if (dekBytes == null || ivB64.isBlank() || ctB64.isBlank()) return null
+    return try {
+        val key = SecretKeySpec(dekBytes, "AES")
+        val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+        val ct = Base64.decode(ctB64, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.doFinal(ct)
+    } catch (_: Exception) {
+        null
+    }
+}
 
 private fun loadSeenMsgIds(context: Context): ArrayDeque<String> {
     val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -370,6 +469,7 @@ private fun showLocalNotification(
     notifyId: Int,
     showPreview: Boolean
 ) {
+    if (isPurgedLocked(context)) return
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val granted = context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
@@ -451,6 +551,7 @@ private fun generateAuthToken(): String {
 
 private fun getOrCreateSelfId(context: Context): String {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    if (prefs.getBoolean(KEY_PURGED_LOCKOUT, false)) return ""
     val existing = prefs.getString(KEY_SELF_ID, null)
     if (!existing.isNullOrBlank()) return existing
     val newId = generateStrongId()
@@ -458,8 +559,9 @@ private fun getOrCreateSelfId(context: Context): String {
     return newId
 }
 
-private fun getOrCreateSelfKeyPair(context: Context): Pair<PrivateKey, String> {
+private fun getOrCreateSelfKeyPair(context: Context): Pair<PrivateKey?, String> {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    if (prefs.getBoolean(KEY_PURGED_LOCKOUT, false)) return null to ""
     val privB64 = prefs.getString(KEY_SELF_EC_PRIV, null)
     val pubB64 = prefs.getString(KEY_SELF_EC_PUB, null)
     if (!privB64.isNullOrBlank() && !pubB64.isNullOrBlank()) {
@@ -608,8 +710,10 @@ private fun isValidRelayId(id: String): Boolean =
     id.matches(Regex("^KR-[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$")) ||
         id.matches(Regex("^KR-[A-Z0-9]{8,32}$"))
 
-private fun sendRelayPacket(toId: String, bodyJson: JSONObject) {
+private fun sendRelayPacket(context: Context, toId: String, bodyJson: JSONObject) {
+    if (isPurgedLocked(context)) return
     sendExecutor.execute {
+        if (isPurgedLocked(context)) return@execute
         var conn: HttpURLConnection? = null
         try {
             val url = URL("$RELAY_BASE_URL/send")
@@ -637,7 +741,8 @@ private fun sendRelayPacket(toId: String, bodyJson: JSONObject) {
     }
 }
 
-private suspend fun pollRelayResult(boxId: String, generation: Long): PollResult {
+private suspend fun pollRelayResult(context: Context, boxId: String, generation: Long): PollResult {
+    if (isPurgedLocked(context) || boxId.isBlank()) return PollResult.Cancelled
     if (!pollInFlight.compareAndSet(false, true)) {
         return PollResult.Skipped
     }
@@ -653,7 +758,8 @@ private suspend fun pollRelayResult(boxId: String, generation: Long): PollResult
                 if (settled.get()) return false
                 val isValid = !cancelledFlag.get() &&
                     pollGeneration.get() == generation &&
-                    cont.isActive
+                    cont.isActive &&
+                    !isPurgedLocked(context)
                 val finalResult = if (isValid) {
                     result
                 } else {
@@ -676,7 +782,7 @@ private suspend fun pollRelayResult(boxId: String, generation: Long): PollResult
                 finishOnce(PollResult.Cancelled)
             }
 
-            if (!cont.isActive || cancelledFlag.get() || pollGeneration.get() != generation) {
+            if (!cont.isActive || cancelledFlag.get() || pollGeneration.get() != generation || isPurgedLocked(context)) {
                 finishOnce(PollResult.Cancelled)
                 return@suspendCancellableCoroutine
             }
@@ -686,7 +792,7 @@ private suspend fun pollRelayResult(boxId: String, generation: Long): PollResult
                 pollExecutor.execute {
                     var conn: HttpURLConnection? = null
                     try {
-                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                        if (cancelledFlag.get() || pollGeneration.get() != generation || isPurgedLocked(context)) {
                             finishOnce(PollResult.Cancelled)
                             return@execute
                         }
@@ -700,12 +806,12 @@ private suspend fun pollRelayResult(boxId: String, generation: Long): PollResult
                         }
                         connRef.set(conn)
 
-                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                        if (cancelledFlag.get() || pollGeneration.get() != generation || isPurgedLocked(context)) {
                             finishOnce(PollResult.Cancelled)
                             return@execute
                         }
                         val code = conn.responseCode
-                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                        if (cancelledFlag.get() || pollGeneration.get() != generation || isPurgedLocked(context)) {
                             finishOnce(PollResult.Cancelled)
                             return@execute
                         }
@@ -714,7 +820,7 @@ private suspend fun pollRelayResult(boxId: String, generation: Long): PollResult
                             return@execute
                         }
                         val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                        if (cancelledFlag.get() || pollGeneration.get() != generation || isPurgedLocked(context)) {
                             finishOnce(PollResult.Cancelled)
                             return@execute
                         }
@@ -727,7 +833,7 @@ private suspend fun pollRelayResult(boxId: String, generation: Long): PollResult
                         }
                         finishOnce(PollResult.Success(bodies))
                     } catch (_: Exception) {
-                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                        if (cancelledFlag.get() || pollGeneration.get() != generation || isPurgedLocked(context)) {
                             finishOnce(PollResult.Cancelled)
                         } else {
                             finishOnce(PollResult.NetworkError)
@@ -754,12 +860,14 @@ private suspend fun pollRelayResult(boxId: String, generation: Long): PollResult
     }
 }
 
-private fun saveState(
+private fun saveStateDekEncrypted(
     context: Context,
+    dekRing: MutableMap<String, ByteArray>,
     friends: List<FriendItem>,
     messagesByFriend: Map<String, List<ChatMessage>>,
     pendingRequests: List<PendingRequest>
 ) {
+    if (isPurgedLocked(context)) return
     val root = JSONObject().apply {
         put("friends", JSONArray().apply {
             friends.forEach { f ->
@@ -787,12 +895,41 @@ private fun saveState(
             messagesByFriend.forEach { (friendId, list) ->
                 put(friendId, JSONArray().apply {
                     list.forEach { m ->
-                        put(JSONObject().apply {
-                            put("text", m.text)
+                        val dekBytes = dekRing[m.dekId]
+                        val encText = if (dekBytes != null) {
+                            encryptWithDek(dekBytes, m.text.toByteArray(Charsets.UTF_8))
+                        } else {
+                            null
+                        }
+                        val msgObj = JSONObject().apply {
+                            put("msgId", m.msgId)
                             put("isMine", m.isMine)
                             put("time", m.time)
-                            if (!m.imageB64.isNullOrBlank()) put("img", m.imageB64)
-                        })
+                            put("dekId", m.dekId)
+                            if (encText != null) {
+                                put("iv", encText.first)
+                                put("ct", encText.second)
+                            }
+                            if (!m.imageB64.isNullOrBlank()) {
+                                val imgBytes = try {
+                                    Base64.decode(m.imageB64, Base64.NO_WRAP)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                val imgDekBytes = dekRing[m.imgDekId]
+                                val encImg = if (imgBytes != null && imgDekBytes != null) {
+                                    encryptWithDek(imgDekBytes, imgBytes)
+                                } else {
+                                    null
+                                }
+                                if (encImg != null) {
+                                    put("imgDekId", m.imgDekId)
+                                    put("imgIv", encImg.first)
+                                    put("imgCt", encImg.second)
+                                }
+                            }
+                        }
+                        put(msgObj)
                     }
                 })
             }
@@ -810,7 +947,11 @@ private data class LoadedState(
     val pendingRequests: List<PendingRequest>
 )
 
-private fun loadState(context: Context): LoadedState? {
+private fun loadStateDekDecrypted(
+    context: Context,
+    dekRing: Map<String, ByteArray>
+): LoadedState? {
+    if (isPurgedLocked(context)) return null
     val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .getString(KEY_STATE_JSON, null) ?: return null
     return try {
@@ -847,15 +988,39 @@ private fun loadState(context: Context): LoadedState? {
         while (keys.hasNext()) {
             val k = keys.next()
             val arr = msgsObj.optJSONArray(k) ?: continue
-            messagesByFriend[k] = (0 until arr.length()).map { i ->
+            val decodedList = mutableListOf<ChatMessage>()
+            for (i in 0 until arr.length()) {
                 val m = arr.getJSONObject(i)
-                ChatMessage(
-                    text = m.getString("text"),
-                    isMine = m.optBoolean("isMine", true),
-                    time = m.optString("time", ""),
-                    imageB64 = m.optString("img", "").ifBlank { null }
+                val dekId = m.optString("dekId", "")
+                val iv = m.optString("iv", "")
+                val ct = m.optString("ct", "")
+                val decBytes = decryptWithDek(dekRing[dekId], iv, ct)
+                if (decBytes == null) continue // DEK破棄済みは復号不能として除外
+                val text = decBytes.toString(Charsets.UTF_8)
+
+                val imgDekId = m.optString("imgDekId", "")
+                val imgIv = m.optString("imgIv", "")
+                val imgCt = m.optString("imgCt", "")
+                val imgBytes = if (imgDekId.isNotBlank()) {
+                    decryptWithDek(dekRing[imgDekId], imgIv, imgCt)
+                } else {
+                    null
+                }
+                val imgB64 = imgBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+
+                decodedList.add(
+                    ChatMessage(
+                        msgId = m.optString("msgId", UUID.randomUUID().toString()),
+                        text = text,
+                        isMine = m.optBoolean("isMine", true),
+                        time = m.optString("time", ""),
+                        imageB64 = imgB64,
+                        dekId = dekId,
+                        imgDekId = if (imgBytes != null) imgDekId else ""
+                    )
                 )
             }
+            messagesByFriend[k] = decodedList
         }
         LoadedState(friends, messagesByFriend, pending)
     } catch (_: Exception) {
@@ -864,6 +1029,7 @@ private fun loadState(context: Context): LoadedState? {
 }
 
 private fun ensureAuthToken(context: Context, authTokens: MutableMap<String, String>, id: String) {
+    if (isPurgedLocked(context)) return
     if (!authTokens.containsKey(id)) {
         authTokens[id] = generateAuthToken()
         saveStringMap(context, KEY_AUTH_TOKENS, authTokens)
@@ -891,13 +1057,40 @@ private fun upsertFriend(
     }
 }
 
+private fun executePurgeLockout(
+    context: Context,
+    dekRing: MutableMap<String, ByteArray>,
+    peerPubKeys: MutableMap<String, String>,
+    authTokens: MutableMap<String, String>,
+    seenMsgQueue: ArrayDeque<String>,
+    seenMsgSet: MutableSet<String>
+) {
+    pollGeneration.incrementAndGet()
+    shredAllDeks(context, dekRing)
+    peerPubKeys.clear()
+    authTokens.clear()
+    seenMsgQueue.clear()
+    seenMsgSet.clear()
+
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    nm.cancelAll()
+
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit()
+        .clear()
+        .putBoolean(KEY_PURGED_LOCKOUT, true)
+        .commit()
+}
+
 class MainActivity : ComponentActivity() {
     private var incomingQrText by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ensureNotificationChannel(this)
-        incomingQrText = extractIncomingQrText(intent)
+        if (!isPurgedLocked(this)) {
+            ensureNotificationChannel(this)
+            incomingQrText = extractIncomingQrText(intent)
+        }
         setContent {
             MaterialTheme(colorScheme = PrimaDarkScheme) {
                 PrimaApp(
@@ -911,7 +1104,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        incomingQrText = extractIncomingQrText(intent)
+        if (!isPurgedLocked(this)) {
+            incomingQrText = extractIncomingQrText(intent)
+        }
     }
 
     private fun extractIncomingQrText(intent: Intent?): String? = when (intent?.action) {
@@ -933,6 +1128,12 @@ private fun PrimaApp(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
+    var purgedLocked by remember { mutableStateOf(isPurgedLocked(context)) }
+    if (purgedLocked) {
+        PurgedLockoutScreen()
+        return
+    }
+
     var savePhotosEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_SAVE_PHOTOS, false)) }
     var notifPreviewEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_NOTIF_PREVIEW, true)) }
 
@@ -951,11 +1152,12 @@ private fun PrimaApp(
     val myInviteCode = remember { getOrCreateSelfId(context) }
     val (myPrivateKey, myPublicKeyB64) = remember { getOrCreateSelfKeyPair(context) }
     val myQrPayload = remember(myInviteCode, myPublicKeyB64) { buildPrimaQrPayload(myInviteCode, myPublicKeyB64) }
+    val dekRing = remember { loadDekRing(context) }
     val peerPubKeys = remember { loadStringMap(context, KEY_PEER_PUBKEYS) }
     val authTokens = remember { loadStringMap(context, KEY_AUTH_TOKENS) }
     val seenMsgQueue = remember { loadSeenMsgIds(context) }
     val seenMsgSet = remember { seenMsgQueue.toMutableSet() }
-    val loaded = remember { loadState(context) }
+    val loaded = remember { loadStateDekDecrypted(context, dekRing) }
 
     var currentTab by remember { mutableStateOf(MainTab.TALKS) }
     var activeChatFriendId by remember { mutableStateOf<String?>(null) }
@@ -963,6 +1165,10 @@ private fun PrimaApp(
     var showQrDialog by remember { mutableStateOf(false) }
     var scannedCandidate by remember { mutableStateOf<ParsedPrimaQr?>(null) }
     var messagesVersion by remember { mutableIntStateOf(0) }
+
+    var showDeleteAllHistoryDialog by remember { mutableStateOf(false) }
+    var showPurgeStep1Dialog by remember { mutableStateOf(false) }
+    var showPurgeStep2Dialog by remember { mutableStateOf(false) }
 
     val friends = remember {
         mutableStateListOf<FriendItem>().apply {
@@ -981,14 +1187,36 @@ private fun PrimaApp(
     }
 
     fun appendIncomingMessage(
+        msgId: String,
         fromId: String,
         text: String,
         previewLabel: String,
         imageB64: String? = null
     ) {
+        val (textDekId, textDekBytes) = createDek(context, dekRing)
+        encryptWithDek(textDekBytes, text.toByteArray(Charsets.UTF_8))
+        var imgDekId = ""
+        if (!imageB64.isNullOrBlank()) {
+            val imgBytes = try { Base64.decode(imageB64, Base64.NO_WRAP) } catch (_: Exception) { null }
+            if (imgBytes != null) {
+                val (id, bytes) = createDek(context, dekRing)
+                encryptWithDek(bytes, imgBytes)
+                imgDekId = id
+            }
+        }
         val timeStr = nowTimeString()
         messagesByFriend.getOrPut(fromId) { mutableListOf() }
-            .add(ChatMessage(text, false, timeStr, imageB64 = imageB64))
+            .add(
+                ChatMessage(
+                    msgId = msgId,
+                    text = text,
+                    isMine = false,
+                    time = timeStr,
+                    imageB64 = imageB64,
+                    dekId = textDekId,
+                    imgDekId = imgDekId
+                )
+            )
         messagesVersion += 1
         val idx = friends.indexOfFirst { it.id == fromId }
         val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
@@ -1010,19 +1238,78 @@ private fun PrimaApp(
     ) {
         val msgId = packet.optString("msgId", "").ifBlank { newMsgId().also { packet.put("msgId", it) } }
         isDuplicateAndRecordMsgId(context, seenMsgQueue, seenMsgSet, msgId)
+        val (textDekId, textDekBytes) = createDek(context, dekRing)
+        encryptWithDek(textDekBytes, text.toByteArray(Charsets.UTF_8))
+        var imgDekId = ""
+        if (!imageB64.isNullOrBlank()) {
+            val imgBytes = try { Base64.decode(imageB64, Base64.NO_WRAP) } catch (_: Exception) { null }
+            if (imgBytes != null) {
+                val (id, bytes) = createDek(context, dekRing)
+                encryptWithDek(bytes, imgBytes)
+                imgDekId = id
+            }
+        }
         val timeStr = nowTimeString()
         messagesByFriend.getOrPut(friendId) { mutableListOf() }
-            .add(ChatMessage(text, true, timeStr, imageB64 = imageB64))
+            .add(
+                ChatMessage(
+                    msgId = msgId,
+                    text = text,
+                    isMine = true,
+                    time = timeStr,
+                    imageB64 = imageB64,
+                    dekId = textDekId,
+                    imgDekId = imgDekId
+                )
+            )
         messagesVersion += 1
         val idx = friends.indexOfFirst { it.id == friendId }
         if (idx >= 0) {
             friends[idx] = friends[idx].copy(lastMessage = previewLabel, lastTime = timeStr, unread = 0)
         }
-        saveState(context, friends, messagesByFriend, pendingRequests)
-        sendRelayPacket(friendId, packet)
+        saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
+        sendRelayPacket(context, friendId, packet)
     }
 
-    LaunchedEffect(incomingQr) {
+    fun deleteSingleMessageDek(friendId: String, msgId: String) {
+        val list = messagesByFriend[friendId] ?: return
+        val target = list.firstOrNull { it.msgId == msgId } ?: return
+        shredDek(context, dekRing, target.dekId)
+        if (target.imgDekId.isNotBlank()) {
+            shredDek(context, dekRing, target.imgDekId)
+        }
+        list.removeAll { it.msgId == msgId }
+        messagesVersion += 1
+        val idx = friends.indexOfFirst { it.id == friendId }
+        if (idx >= 0) {
+            val last = list.lastOrNull()
+            friends[idx] = friends[idx].copy(
+                lastMessage = last?.text ?: "",
+                lastTime = last?.time ?: friends[idx].lastTime
+            )
+        }
+        saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
+    }
+
+    fun deleteAllTalkHistoryDek() {
+        messagesByFriend.values.forEach { list ->
+            list.forEach { m ->
+                shredDek(context, dekRing, m.dekId)
+                if (m.imgDekId.isNotBlank()) {
+                    shredDek(context, dekRing, m.imgDekId)
+                }
+            }
+        }
+        messagesByFriend.clear()
+        for (i in friends.indices) {
+            friends[i] = friends[i].copy(lastMessage = "", unread = 0)
+        }
+        messagesVersion += 1
+        saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
+    }
+
+    LaunchedEffect(incomingQr, purgedLocked) {
+        if (purgedLocked) return@LaunchedEffect
         val raw = incomingQr ?: return@LaunchedEffect
         onConsumeIncomingQr()
         val parsed = parsePrimaQrPayload(raw)
@@ -1040,15 +1327,18 @@ private fun PrimaApp(
         }
     }
 
-    LaunchedEffect(myInviteCode, lifecycleOwner) {
+    LaunchedEffect(myInviteCode, purgedLocked, lifecycleOwner) {
+        if (purgedLocked || myInviteCode.isBlank()) return@LaunchedEffect
+        val privKey = myPrivateKey ?: return@LaunchedEffect
         val generation = pollGeneration.incrementAndGet()
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             var consecutiveFailures = 0
-            while (currentCoroutineContext().isActive) {
-                val result = pollRelayResult(myInviteCode, generation)
+            while (currentCoroutineContext().isActive && !isPurgedLocked(context)) {
+                val result = pollRelayResult(context, myInviteCode, generation)
                 if (!currentCoroutineContext().isActive ||
                     !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
-                    pollGeneration.get() != generation
+                    pollGeneration.get() != generation ||
+                    isPurgedLocked(context)
                 ) {
                     break
                 }
@@ -1071,7 +1361,7 @@ private fun PrimaApp(
                                 val type = json.optString("type", "")
                                 val fromId = normalizeId(json.optString("fromId", ""))
                                 if (fromId.isEmpty() || fromId == myInviteCode) return@forEach
-                                val msgId = json.optString("msgId", "")
+                                val msgId = json.optString("msgId", "").ifBlank { newMsgId() }
                                 if (isDuplicateAndRecordMsgId(context, seenMsgQueue, seenMsgSet, msgId)) {
                                     return@forEach
                                 }
@@ -1108,7 +1398,7 @@ private fun PrimaApp(
                                         val iv = json.optString("iv", "")
                                         val ct = json.optString("ct", "")
                                         val decBytes = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
-                                            decryptBytesFromPeer(myPrivateKey, peerPub, iv, ct)
+                                            decryptBytesFromPeer(privKey, peerPub, iv, ct)
                                         } else {
                                             null
                                         }
@@ -1116,13 +1406,19 @@ private fun PrimaApp(
                                             val saved = if (savePhotosEnabled) saveJpegToGallery(context, decBytes) else false
                                             val label = if (saved) "写真（保存済み）" else "写真（保存なし）"
                                             appendIncomingMessage(
+                                                msgId = msgId,
                                                 fromId = fromId,
                                                 text = label,
                                                 previewLabel = "[写真]",
                                                 imageB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
                                             )
                                         } else {
-                                            appendIncomingMessage(fromId, "[写真復号不可：鍵不一致または未交換]", "[写真]")
+                                            appendIncomingMessage(
+                                                msgId = msgId,
+                                                fromId = fromId,
+                                                text = "[写真復号不可：鍵不一致または未交換]",
+                                                previewLabel = "[写真]"
+                                            )
                                         }
                                         changed = true
                                     }
@@ -1133,11 +1429,11 @@ private fun PrimaApp(
                                         val iv = json.optString("iv", "")
                                         val ct = json.optString("ct", "")
                                         val text = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
-                                            decryptFromPeer(myPrivateKey, peerPub, iv, ct) ?: "[復号失敗：鍵不一致]"
+                                            decryptFromPeer(privKey, peerPub, iv, ct) ?: "[復号失敗：鍵不一致]"
                                         } else {
                                             "[復号不可：公開鍵未交換]"
                                         }
-                                        appendIncomingMessage(fromId, text, text)
+                                        appendIncomingMessage(msgId, fromId, text, text)
                                         changed = true
                                     }
                                     "msg" -> Unit // フェイルクローズ：平文フォールバック破棄
@@ -1147,7 +1443,7 @@ private fun PrimaApp(
                                 currentCoroutineContext().isActive &&
                                 pollGeneration.get() == generation
                             ) {
-                                saveState(context, friends, messagesByFriend, pendingRequests)
+                                saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
                             }
                         }
                     }
@@ -1155,7 +1451,8 @@ private fun PrimaApp(
 
                 if (!currentCoroutineContext().isActive ||
                     !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
-                    pollGeneration.get() != generation
+                    pollGeneration.get() != generation ||
+                    isPurgedLocked(context)
                 ) {
                     break
                 }
@@ -1180,13 +1477,14 @@ private fun PrimaApp(
             contract = ActivityResultContracts.PickVisualMedia()
         ) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
+            val privKey = myPrivateKey ?: return@rememberLauncherForActivityResult
             if (!activeFriend.verifiedQr) {
                 scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
                 return@rememberLauncherForActivityResult
             }
             val peerPub = peerPubKeys[activeFriend.id] ?: return@rememberLauncherForActivityResult
             val jpegBytes = compressUriToJpegBytes(context, uri) ?: return@rememberLauncherForActivityResult
-            val enc = encryptBytesForPeer(myPrivateKey, peerPub, jpegBytes) ?: return@rememberLauncherForActivityResult
+            val enc = encryptBytesForPeer(privKey, peerPub, jpegBytes) ?: return@rememberLauncherForActivityResult
             appendOutgoingMessage(
                 friendId = activeFriend.id,
                 text = "写真（保存なし）",
@@ -1209,15 +1507,19 @@ private fun PrimaApp(
             onPickImage = {
                 photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
+            onDeleteMessage = { msgId ->
+                deleteSingleMessageDek(activeFriend.id, msgId)
+            },
             onSend = { text ->
                 val trimmed = text.trim()
                 if (trimmed.isEmpty()) return@ChatRoomScreen
+                val privKey = myPrivateKey ?: return@ChatRoomScreen
                 if (!activeFriend.verifiedQr) {
                     scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
                     return@ChatRoomScreen
                 }
                 val peerPub = peerPubKeys[activeFriend.id] ?: return@ChatRoomScreen
-                val enc = encryptForPeer(myPrivateKey, peerPub, trimmed) ?: return@ChatRoomScreen
+                val enc = encryptForPeer(privKey, peerPub, trimmed) ?: return@ChatRoomScreen
                 appendOutgoingMessage(
                     friendId = activeFriend.id,
                     text = trimmed,
@@ -1252,10 +1554,18 @@ private fun PrimaApp(
                             fontWeight = FontWeight.SemiBold,
                             color = TextPrimary
                         )
-                        if (currentTab == MainTab.FRIENDS) {
-                            IconButton(onClick = { showAddSheet = true }) {
-                                Icon(Icons.Default.Add, contentDescription = "友達追加", tint = AccentTeal)
+                        when (currentTab) {
+                            MainTab.FRIENDS -> {
+                                IconButton(onClick = { showAddSheet = true }) {
+                                    Icon(Icons.Default.Add, contentDescription = "友達追加", tint = AccentTeal)
+                                }
                             }
+                            MainTab.TALKS -> {
+                                IconButton(onClick = { showDeleteAllHistoryDialog = true }) {
+                                    SkullOutlineIcon(modifier = Modifier.size(24.dp), color = PurgeBodyRed)
+                                }
+                            }
+                            MainTab.SETTINGS -> Unit
                         }
                     }
                 }
@@ -1278,7 +1588,7 @@ private fun PrimaApp(
                     val idx = friends.indexOfFirst { it.id == friend.id }
                     if (idx >= 0) {
                         friends[idx] = friends[idx].copy(unread = 0)
-                        saveState(context, friends, messagesByFriend, pendingRequests)
+                        saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
                     }
                     activeChatFriendId = friend.id
                 }
@@ -1290,7 +1600,7 @@ private fun PrimaApp(
                             val existingPub = peerPubKeys[req.fromId]
                             pendingRequests.removeAll { it.fromId == req.fromId }
                             if (!existingPub.isNullOrBlank() && req.fromPubKey.isNotBlank() && existingPub != req.fromPubKey) {
-                                saveState(context, friends, messagesByFriend, pendingRequests)
+                                saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
                                 return@FriendsTab
                             }
                             if (req.fromPubKey.isNotBlank()) {
@@ -1299,8 +1609,9 @@ private fun PrimaApp(
                             }
                             upsertFriend(friends, req.fromId, req.fromName, "E2EE鍵交換完了・相互追加済み", verifiedQr = false)
                             ensureAuthToken(context, authTokens, req.fromId)
-                            saveState(context, friends, messagesByFriend, pendingRequests)
+                            saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
                             sendRelayPacket(
+                                context,
                                 req.fromId,
                                 JSONObject().apply {
                                     put("type", "friend_accept")
@@ -1313,7 +1624,7 @@ private fun PrimaApp(
                         },
                         onReject = { req ->
                             pendingRequests.removeAll { it.fromId == req.fromId }
-                            saveState(context, friends, messagesByFriend, pendingRequests)
+                            saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
                         },
                         onOpenChat = openChat
                     )
@@ -1331,6 +1642,7 @@ private fun PrimaApp(
                             notifPreviewEnabled = enabled
                             prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
                         },
+                        onRequestPurge = { showPurgeStep1Dialog = true },
                         onCopyId = {
                             context.getSystemService(ClipboardManager::class.java)
                                 ?.setPrimaryClip(ClipData.newPlainText("invite", myInviteCode))
@@ -1340,6 +1652,106 @@ private fun PrimaApp(
                 }
             }
         }
+    }
+
+    if (showDeleteAllHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAllHistoryDialog = false },
+            containerColor = SurfaceDark,
+            title = { Text("トーク履歴を破棄", color = TextPrimary) },
+            text = {
+                Text(
+                    "すべてのトーク履歴と復号鍵をこの端末から完全に破棄しますか？（友達リスト・自分のIDは残ります）",
+                    color = TextMuted
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteAllHistoryDialog = false
+                        deleteAllTalkHistoryDek()
+                    }
+                ) {
+                    Text("破棄する", color = PurgeBodyRed, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAllHistoryDialog = false }) {
+                    Text("キャンセル", color = TextMuted)
+                }
+            }
+        )
+    }
+
+    if (showPurgeStep1Dialog) {
+        AlertDialog(
+            onDismissRequest = { showPurgeStep1Dialog = false },
+            containerColor = SurfaceDark,
+            title = { Text("パージを起動します", color = PurgeTitleRed, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "このID・友達リスト・履歴・すべての鍵を完全に破棄します。このPRIMAは二度と使用できなくなります。",
+                    color = PurgeBodyRed
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showPurgeStep1Dialog = false
+                        showPurgeStep2Dialog = true
+                    }
+                ) {
+                    Text("次へ", color = PurgeTitleRed, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPurgeStep1Dialog = false }) {
+                    Text("キャンセル", color = PurgeBodyRed)
+                }
+            }
+        )
+    }
+
+    if (showPurgeStep2Dialog) {
+        AlertDialog(
+            onDismissRequest = { showPurgeStep2Dialog = false },
+            containerColor = SurfaceDark,
+            title = { Text("最終確認", color = PurgeTitleRed, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "すべての鍵を破棄し、アプリを完全封鎖します。本当に実行しますか？",
+                    color = PurgeBodyRed
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPurgeStep2Dialog = false
+                        executePurgeLockout(
+                            context = context,
+                            dekRing = dekRing,
+                            peerPubKeys = peerPubKeys,
+                            authTokens = authTokens,
+                            seenMsgQueue = seenMsgQueue,
+                            seenMsgSet = seenMsgSet
+                        )
+                        friends.clear()
+                        pendingRequests.clear()
+                        messagesByFriend.clear()
+                        activeChatFriendId = null
+                        purgedLocked = true
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PurgeTitleRed, contentColor = TextPrimary)
+                ) {
+                    Text("実行")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPurgeStep2Dialog = false }) {
+                    Text("キャンセル", color = PurgeBodyRed)
+                }
+            }
+        )
     }
 
     if (showAddSheet) {
@@ -1412,8 +1824,9 @@ private fun PrimaApp(
                                 val display = tempName.trim().ifEmpty { "Friend-${code.takeLast(4)}" }
                                 ensureAuthToken(context, authTokens, code)
                                 upsertFriend(friends, code, display, "申請中（相手の承認待ち）", verifiedQr = false)
-                                saveState(context, friends, messagesByFriend, pendingRequests)
+                                saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
                                 sendRelayPacket(
+                                    context,
                                     code,
                                     JSONObject().apply {
                                         put("type", "friend_request")
@@ -1498,7 +1911,7 @@ private fun PrimaApp(
                             verifiedQr = true
                         )
                         pendingRequests.removeAll { it.fromId == candidate.id }
-                        saveState(context, friends, messagesByFriend, pendingRequests)
+                        saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
                         scope.launch { snackbarHostState.showSnackbar("QRを確認済みにしました（相手側もスキャン待ち）") }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgDark)
@@ -1509,6 +1922,101 @@ private fun PrimaApp(
             dismissButton = {
                 TextButton(onClick = { scannedCandidate = null }) { Text("キャンセル", color = TextMuted) }
             }
+        )
+    }
+}
+
+@Composable
+private fun PurgedLockoutScreen() {
+    Surface(
+        color = BgDark,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 28.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                SkullOutlineIcon(modifier = Modifier.size(44.dp), color = PurgeTitleRed)
+                Text(
+                    text = "封鎖済み",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = PurgeTitleRed
+                )
+                Text(
+                    text = "すべての鍵とデータを破棄しました。このPRIMAは使用できません。再開するにはアンインストールして再インストールしてください。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = PurgeBodyRed,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SkullOutlineIcon(modifier: Modifier = Modifier, color: Color) {
+    Canvas(modifier = modifier) {
+        val strokeWidth = size.minDimension * 0.085f
+        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val craniumPath = Path().apply {
+            addArc(
+                rect = androidx.compose.ui.geometry.Rect(
+                    left = size.width * 0.18f,
+                    top = size.height * 0.10f,
+                    right = size.width * 0.82f,
+                    bottom = size.height * 0.72f
+                ),
+                startAngleDegrees = 145f,
+                sweepAngleDegrees = 250f
+            )
+            lineTo(size.width * 0.68f, size.height * 0.88f)
+            lineTo(size.width * 0.32f, size.height * 0.88f)
+            close()
+        }
+        drawPath(path = craniumPath, color = color, style = stroke)
+        drawCircle(
+            color = color,
+            radius = size.minDimension * 0.095f,
+            center = Offset(size.width * 0.36f, size.height * 0.46f),
+            style = stroke
+        )
+        drawCircle(
+            color = color,
+            radius = size.minDimension * 0.095f,
+            center = Offset(size.width * 0.64f, size.height * 0.46f),
+            style = stroke
+        )
+        drawLine(
+            color = color,
+            start = Offset(size.width * 0.42f, size.height * 0.75f),
+            end = Offset(size.width * 0.42f, size.height * 0.88f),
+            strokeWidth = strokeWidth * 0.7f
+        )
+        drawLine(
+            color = color,
+            start = Offset(size.width * 0.58f, size.height * 0.75f),
+            end = Offset(size.width * 0.58f, size.height * 0.88f),
+            strokeWidth = strokeWidth * 0.7f
+        )
+        drawArc(
+            rect = androidx.compose.ui.geometry.Rect(
+                Offset(size.width * 0.44f, size.height * 0.56f),
+                Size(size.width * 0.12f, size.height * 0.12f)
+            ),
+            startAngleDegrees = 0f,
+            sweepAngleDegrees = 360f,
+            useCenter = false,
+            color = color,
+            style = stroke * 0.7f
         )
     }
 }
@@ -1662,6 +2170,7 @@ private fun SettingsTab(
     notifPreviewEnabled: Boolean,
     onToggleSavePhotos: (Boolean) -> Unit,
     onToggleNotifPreview: (Boolean) -> Unit,
+    onRequestPurge: () -> Unit,
     onCopyId: () -> Unit,
     onShowQr: () -> Unit
 ) {
@@ -1711,6 +2220,22 @@ private fun SettingsTab(
             HorizontalDivider(color = Color(0xFF1F2730))
         }
         item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onRequestPurge)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("パージ（完全封鎖）", color = PurgeTitleRed, fontWeight = FontWeight.SemiBold)
+                    Text("ID・友達・履歴・鍵を一括破棄し使用不能にします", style = MaterialTheme.typography.bodySmall, color = PurgeBodyRed)
+                }
+            }
+            HorizontalDivider(color = Color(0xFF1F2730))
+        }
+        item {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(2.dp))
@@ -1721,15 +2246,19 @@ private fun SettingsTab(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatRoomScreen(
     friend: FriendItem,
     messages: List<ChatMessage>,
     onBack: () -> Unit,
     onPickImage: () -> Unit,
+    onDeleteMessage: (String) -> Unit,
     onSend: (String) -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
+    var menuTargetMsg by remember { mutableStateOf<ChatMessage?>(null) }
+    var confirmDeleteMsg by remember { mutableStateOf<ChatMessage?>(null) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(messages.size) {
@@ -1787,13 +2316,19 @@ private fun ChatRoomScreen(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(messages) { msg ->
+            items(messages, key = { it.msgId }) { msg ->
                 val bitmap = remember(msg.imageB64) { decodeBitmapBase64(msg.imageB64) }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start) {
                     Surface(
                         color = if (msg.isMine) BubbleMine else BubblePeer,
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.padding(start = if (msg.isMine) 56.dp else 0.dp, end = if (msg.isMine) 0.dp else 56.dp)
+                        modifier = Modifier
+                            .padding(start = if (msg.isMine) 56.dp else 0.dp, end = if (msg.isMine) 0.dp else 56.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .combinedClickable(
+                                onClick = {},
+                                onLongClick = { menuTargetMsg = msg }
+                            )
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                             if (bitmap != null) {
@@ -1813,6 +2348,52 @@ private fun ChatRoomScreen(
                 }
             }
         }
+    }
+
+    val targetMenu = menuTargetMsg
+    if (targetMenu != null) {
+        AlertDialog(
+            onDismissRequest = { menuTargetMsg = null },
+            containerColor = SurfaceDark,
+            title = { Text("メッセージ操作", color = TextPrimary) },
+            text = {
+                TextButton(
+                    onClick = {
+                        menuTargetMsg = null
+                        confirmDeleteMsg = targetMenu
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("この端末から消去", color = PurgeBodyRed, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { menuTargetMsg = null }) { Text("キャンセル", color = TextMuted) }
+            }
+        )
+    }
+
+    val targetConfirm = confirmDeleteMsg
+    if (targetConfirm != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteMsg = null },
+            containerColor = SurfaceDark,
+            title = { Text("本当に削除しますか？", color = TextPrimary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteMsg = null
+                        onDeleteMessage(targetConfirm.msgId)
+                    }
+                ) {
+                    Text("削除", color = PurgeBodyRed, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteMsg = null }) { Text("キャンセル", color = TextMuted) }
+            }
+        )
     }
 }
 
