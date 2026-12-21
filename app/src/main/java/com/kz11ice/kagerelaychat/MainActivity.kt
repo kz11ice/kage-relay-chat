@@ -137,6 +137,7 @@ import java.security.spec.X509EncodedKeySpec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -158,6 +159,7 @@ private val TextMuted = Color(0xFF9AA7B2)
 private const val RELAY_BASE_URL = "https://kage-relay-chat.anonymous-jp1306.workers.dev"
 private const val NOTIF_CHANNEL_ID = "prima_msg_high"
 private const val POLL_SKIP_DELAY_MS = 500L
+private const val SEEN_MSG_ID_LIMIT = 500
 
 private enum class MainTab(val label: String) {
     FRIENDS("友達"),
@@ -210,6 +212,7 @@ private const val KEY_SELF_EC_PUB = "self_ec_pub_v1"
 private const val KEY_PEER_PUBKEYS = "peer_ec_pubkeys_v1"
 private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
 private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
+private const val KEY_SEEN_MSG_IDS = "seen_msg_ids_v1"
 
 private val sendExecutor = Executors.newSingleThreadExecutor()
 private val pollExecutor = Executors.newSingleThreadExecutor()
@@ -230,6 +233,69 @@ private fun nextPollDelayMs(consecutiveFailures: Int): Long = when {
     consecutiveFailures == 1 -> 6_000L
     consecutiveFailures == 2 -> 12_000L
     else -> 30_000L
+}
+
+private fun newMsgId(): String = UUID.randomUUID().toString()
+
+private fun loadSeenMsgIds(context: Context): ArrayDeque<String> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_SEEN_MSG_IDS, null) ?: return ArrayDeque()
+    return try {
+        val arr = JSONArray(raw)
+        ArrayDeque<String>(arr.length()).apply {
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i, "")
+                if (id.isNotBlank()) addLast(id)
+            }
+        }
+    } catch (_: Exception) {
+        ArrayDeque()
+    }
+}
+
+private fun saveSeenMsgIds(context: Context, queue: ArrayDeque<String>) {
+    val arr = JSONArray().apply { queue.forEach { put(it) } }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_SEEN_MSG_IDS, arr.toString())
+        .apply()
+}
+
+private fun isDuplicateAndRecordMsgId(
+    context: Context,
+    seenQueue: ArrayDeque<String>,
+    seenSet: MutableSet<String>,
+    msgId: String
+): Boolean {
+    if (msgId.isBlank()) return false
+    if (seenSet.contains(msgId)) return true
+    seenSet.add(msgId)
+    seenQueue.addLast(msgId)
+    while (seenQueue.size > SEEN_MSG_ID_LIMIT) {
+        val evicted = seenQueue.removeFirst()
+        seenSet.remove(evicted)
+    }
+    saveSeenMsgIds(context, seenQueue)
+    return false
+}
+
+private fun computeSafetyNumber(
+    selfId: String,
+    selfPubB64: String,
+    peerId: String,
+    peerPubB64: String
+): String {
+    val a = "${normalizeId(selfId)}|${selfPubB64.trim()}"
+    val b = "${normalizeId(peerId)}|${peerPubB64.trim()}"
+    val pair = if (a <= b) "$a::$b" else "$b::$a"
+    val digest = MessageDigest.getInstance("SHA-256").digest(pair.toByteArray(Charsets.UTF_8))
+    val digits = buildString(16) {
+        for (i in 0 until 8) {
+            val v = ((digest[i * 2].toInt() and 0xFF) shl 8) or (digest[i * 2 + 1].toInt() and 0xFF)
+            append((v % 100).toString().padStart(2, '0'))
+        }
+    }
+    return "${digits.substring(0, 4)}-${digits.substring(4, 8)}-${digits.substring(8, 12)}-${digits.substring(12, 16)}"
 }
 
 private fun buildPrimaQrPayload(selfId: String, pubKeyB64: String): String =
@@ -887,6 +953,8 @@ private fun PrimaApp(
     val myQrPayload = remember(myInviteCode, myPublicKeyB64) { buildPrimaQrPayload(myInviteCode, myPublicKeyB64) }
     val peerPubKeys = remember { loadStringMap(context, KEY_PEER_PUBKEYS) }
     val authTokens = remember { loadStringMap(context, KEY_AUTH_TOKENS) }
+    val seenMsgQueue = remember { loadSeenMsgIds(context) }
+    val seenMsgSet = remember { seenMsgQueue.toMutableSet() }
     val loaded = remember { loadState(context) }
 
     var currentTab by remember { mutableStateOf(MainTab.TALKS) }
@@ -940,6 +1008,8 @@ private fun PrimaApp(
         packet: JSONObject,
         imageB64: String? = null
     ) {
+        val msgId = packet.optString("msgId", "").ifBlank { newMsgId().also { packet.put("msgId", it) } }
+        isDuplicateAndRecordMsgId(context, seenMsgQueue, seenMsgSet, msgId)
         val timeStr = nowTimeString()
         messagesByFriend.getOrPut(friendId) { mutableListOf() }
             .add(ChatMessage(text, true, timeStr, imageB64 = imageB64))
@@ -1001,6 +1071,10 @@ private fun PrimaApp(
                                 val type = json.optString("type", "")
                                 val fromId = normalizeId(json.optString("fromId", ""))
                                 if (fromId.isEmpty() || fromId == myInviteCode) return@forEach
+                                val msgId = json.optString("msgId", "")
+                                if (isDuplicateAndRecordMsgId(context, seenMsgQueue, seenMsgSet, msgId)) {
+                                    return@forEach
+                                }
 
                                 when (type) {
                                     "friend_request" -> {
@@ -1121,6 +1195,7 @@ private fun PrimaApp(
                 packet = JSONObject().apply {
                     put("type", "img_e2ee")
                     put("fromId", myInviteCode)
+                    put("msgId", newMsgId())
                     put("iv", enc.optString("iv", ""))
                     put("ct", enc.optString("ct", ""))
                 }
@@ -1150,6 +1225,7 @@ private fun PrimaApp(
                     packet = JSONObject().apply {
                         put("type", "msg_e2ee")
                         put("fromId", myInviteCode)
+                        put("msgId", newMsgId())
                         put("iv", enc.optString("iv", ""))
                         put("ct", enc.optString("ct", ""))
                     }
@@ -1229,6 +1305,7 @@ private fun PrimaApp(
                                 JSONObject().apply {
                                     put("type", "friend_accept")
                                     put("fromId", myInviteCode)
+                                    put("msgId", newMsgId())
                                     put("fromName", "Friend-${myInviteCode.takeLast(4)}")
                                     put("pubKey", myPublicKeyB64)
                                 }
@@ -1341,6 +1418,7 @@ private fun PrimaApp(
                                     JSONObject().apply {
                                         put("type", "friend_request")
                                         put("fromId", myInviteCode)
+                                        put("msgId", newMsgId())
                                         put("fromName", "Friend-${myInviteCode.takeLast(4)}")
                                         put("pubKey", myPublicKeyB64)
                                     }
@@ -1386,6 +1464,9 @@ private fun PrimaApp(
 
     val candidate = scannedCandidate
     if (candidate != null) {
+        val safetyNumber = remember(myInviteCode, myPublicKeyB64, candidate.id, candidate.pubKeyB64) {
+            computeSafetyNumber(myInviteCode, myPublicKeyB64, candidate.id, candidate.pubKeyB64)
+        }
         AlertDialog(
             onDismissRequest = { scannedCandidate = null },
             containerColor = SurfaceDark,
@@ -1393,6 +1474,7 @@ private fun PrimaApp(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("ID: ${candidate.id}", color = AccentTeal, style = MaterialTheme.typography.bodyMedium)
+                    Text("安全番号: $safetyNumber", color = TextPrimary, style = MaterialTheme.typography.labelLarge)
                     Text("相手側もあなたのQRを読むと相互通信が解禁されます。", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                 }
             },
