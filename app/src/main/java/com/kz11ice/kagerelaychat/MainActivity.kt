@@ -132,6 +132,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -162,7 +163,7 @@ import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
-// クリーンな白ベース（ライトUI）
+// クリーンな白ベース（一覧・設定）
 private val BgDark = Color(0xFFF4F6F9)
 private val SurfaceDark = Color(0xFFFFFFFF)
 private val AccentTeal = Color(0xFF0284C7)
@@ -174,6 +175,17 @@ private val DividerLight = Color(0xFFE2E8F0)
 private val BorderLight = Color(0xFFCBD5E1)
 private val PurgeTitleRed = Color(0xFFB71C1C)
 private val PurgeBodyRed = Color(0xFFD32F2F)
+
+// トークルーム内だけ元のダークブルー
+private val ChatBgDark = Color(0xFF14191F)
+private val ChatSurfaceDark = Color(0xFF1E242B)
+private val ChatBubbleMine = Color(0xFF1E4E68)
+private val ChatBubblePeer = Color(0xFF28313B)
+private val ChatTextPrimary = Color(0xFFE6EDF3)
+private val ChatTextMuted = Color(0xFF9AA7B2)
+private val ChatDivider = Color(0xFF2B343F)
+private val ChatBorder = Color(0xFF394452)
+private val ChatAccent = Color(0xFF38BDF8)
 
 private val AvatarBgPalette = listOf(
     Color(0xFFDBEAFE),
@@ -286,6 +298,30 @@ private fun newMsgId(): String = UUID.randomUUID().toString()
 private fun isPurgedLocked(context: Context): Boolean =
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .getBoolean(KEY_PURGED_LOCKOUT, false)
+
+private fun deleteChildrenRecursively(dir: File?) {
+    if (dir == null || !dir.exists()) return
+    val children = dir.listFiles() ?: return
+    for (child in children) {
+        if (child.isDirectory) {
+            child.deleteRecursively()
+        } else {
+            try {
+                child.delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
+
+private fun purgeAppFileCaches(context: Context) {
+    deleteChildrenRecursively(context.cacheDir)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        deleteChildrenRecursively(context.codeCacheDir)
+    }
+    deleteChildrenRecursively(context.filesDir)
+    deleteChildrenRecursively(context.externalCacheDir)
+}
 
 private fun loadDekRing(context: Context): MutableMap<String, ByteArray> {
     val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1103,6 +1139,8 @@ private fun executePurgeLockout(
 
     val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     nm.cancelAll()
+
+    purgeAppFileCaches(context)
 
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     prefs.edit()
@@ -1974,7 +2012,7 @@ private fun PrimaApp(
 @Composable
 private fun PurgedLockoutScreen() {
     Surface(
-        color = Color(0xFF14191F),
+        color = ChatBgDark,
         modifier = Modifier.fillMaxSize()
     ) {
         Box(
@@ -2312,17 +2350,17 @@ private fun ChatRoomScreen(
     }
 
     Scaffold(
-        containerColor = BgDark,
+        containerColor = ChatBgDark,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
+            Surface(color = ChatSurfaceDark, modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
                 Column {
                     Row(
                         modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "戻る", tint = TextPrimary)
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "戻る", tint = ChatTextPrimary)
                         }
                         Row(
                             modifier = Modifier
@@ -2337,7 +2375,7 @@ private fun ChatRoomScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     friend.name,
-                                    color = TextPrimary,
+                                    color = ChatTextPrimary,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -2345,43 +2383,43 @@ private fun ChatRoomScreen(
                                 Text(
                                     "${friend.id}・タップで名前変更",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = TextMuted,
+                                    color = ChatTextMuted,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
-                    HorizontalDivider(color = DividerLight, thickness = 1.dp)
+                    HorizontalDivider(color = ChatDivider, thickness = 1.dp)
                 }
             }
         },
         bottomBar = {
-            Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+            Surface(color = ChatSurfaceDark, modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
                 Column {
-                    HorizontalDivider(color = DividerLight, thickness = 1.dp)
+                    HorizontalDivider(color = ChatDivider, thickness = 1.dp)
                     Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onPickImage) { Icon(Icons.Default.Image, "写真送信", tint = AccentTeal) }
+                        IconButton(onClick = onPickImage) { Icon(Icons.Default.Image, "写真送信", tint = ChatAccent) }
                         OutlinedTextField(
                             value = draft,
                             onValueChange = { draft = it },
-                            placeholder = { Text("メッセージ", color = TextMuted) },
+                            placeholder = { Text("メッセージ", color = ChatTextMuted) },
                             modifier = Modifier.weight(1f),
                             maxLines = 4,
                             shape = RoundedCornerShape(20.dp),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = AccentTeal,
-                                unfocusedBorderColor = BorderLight,
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary
+                                focusedBorderColor = ChatAccent,
+                                unfocusedBorderColor = ChatBorder,
+                                focusedTextColor = ChatTextPrimary,
+                                unfocusedTextColor = ChatTextPrimary
                             )
                         )
                         Spacer(Modifier.width(6.dp))
                         IconButton(
                             onClick = { if (draft.isNotBlank()) { onSend(draft); draft = "" } },
-                            modifier = Modifier.size(48.dp).clip(CircleShape).background(AccentTeal)
+                            modifier = Modifier.size(48.dp).clip(CircleShape).background(ChatAccent)
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, "送信", tint = Color.White)
+                            Icon(Icons.AutoMirrored.Filled.Send, "送信", tint = ChatBgDark)
                         }
                     }
                 }
@@ -2407,22 +2445,22 @@ private fun ChatRoomScreen(
                         text = friend.name,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary
+                        color = ChatTextPrimary
                     )
                     Text(
                         text = friend.id,
                         style = MaterialTheme.typography.labelSmall,
-                        color = TextMuted
+                        color = ChatTextMuted
                     )
                     if (friend.verifiedQr) {
                         Surface(
-                            color = Color(0xFFE0F2FE),
+                            color = Color(0xFF1B3546),
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Text(
                                 text = "QR確認済の相手",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = AccentTeal,
+                                color = ChatAccent,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                             )
                         }
@@ -2433,9 +2471,8 @@ private fun ChatRoomScreen(
                 val bitmap = remember(msg.imageB64) { decodeBitmapBase64(msg.imageB64) }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = if (msg.isMine) Arrangement.End else Arrangement.Start) {
                     Surface(
-                        color = if (msg.isMine) BubbleMine else BubblePeer,
+                        color = if (msg.isMine) ChatBubbleMine else ChatBubblePeer,
                         shape = RoundedCornerShape(14.dp),
-                        border = if (msg.isMine) null else BorderStroke(1.dp, DividerLight),
                         modifier = Modifier
                             .padding(start = if (msg.isMine) 56.dp else 0.dp, end = if (msg.isMine) 0.dp else 56.dp)
                             .clip(RoundedCornerShape(14.dp))
@@ -2454,9 +2491,9 @@ private fun ChatRoomScreen(
                                 )
                                 Spacer(Modifier.height(4.dp))
                             }
-                            Text(msg.text, color = TextPrimary)
+                            Text(msg.text, color = ChatTextPrimary)
                             Spacer(Modifier.height(2.dp))
-                            Text(msg.time, style = MaterialTheme.typography.labelSmall, color = TextMuted, modifier = Modifier.align(Alignment.End))
+                            Text(msg.time, style = MaterialTheme.typography.labelSmall, color = ChatTextMuted, modifier = Modifier.align(Alignment.End))
                         }
                     }
                 }
@@ -2468,14 +2505,14 @@ private fun ChatRoomScreen(
         var nameInput by remember(friend.id, friend.name) { mutableStateOf(friend.name) }
         AlertDialog(
             onDismissRequest = { showRenameDialog = false },
-            containerColor = SurfaceDark,
-            title = { Text("表示名を変更", color = TextPrimary) },
+            containerColor = ChatSurfaceDark,
+            title = { Text("表示名を変更", color = ChatTextPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         "この端末内だけの表示名です。相手には通知されません。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
+                        color = ChatTextMuted
                     )
                     OutlinedTextField(
                         value = nameInput,
@@ -2483,10 +2520,10 @@ private fun ChatRoomScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AccentTeal,
-                            unfocusedBorderColor = BorderLight,
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary
+                            focusedBorderColor = ChatAccent,
+                            unfocusedBorderColor = ChatBorder,
+                            focusedTextColor = ChatTextPrimary,
+                            unfocusedTextColor = ChatTextPrimary
                         )
                     )
                 }
@@ -2500,12 +2537,12 @@ private fun ChatRoomScreen(
                         }
                     }
                 ) {
-                    Text("保存", color = AccentTeal, fontWeight = FontWeight.SemiBold)
+                    Text("保存", color = ChatAccent, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showRenameDialog = false }) {
-                    Text("キャンセル", color = TextMuted)
+                    Text("キャンセル", color = ChatTextMuted)
                 }
             }
         )
@@ -2515,8 +2552,8 @@ private fun ChatRoomScreen(
     if (targetMenu != null) {
         AlertDialog(
             onDismissRequest = { menuTargetMsg = null },
-            containerColor = SurfaceDark,
-            title = { Text("メッセージ操作", color = TextPrimary) },
+            containerColor = ChatSurfaceDark,
+            title = { Text("メッセージ操作", color = ChatTextPrimary) },
             text = {
                 TextButton(
                     onClick = {
@@ -2530,7 +2567,7 @@ private fun ChatRoomScreen(
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { menuTargetMsg = null }) { Text("キャンセル", color = TextMuted) }
+                TextButton(onClick = { menuTargetMsg = null }) { Text("キャンセル", color = ChatTextMuted) }
             }
         )
     }
@@ -2539,8 +2576,8 @@ private fun ChatRoomScreen(
     if (targetConfirm != null) {
         AlertDialog(
             onDismissRequest = { confirmDeleteMsg = null },
-            containerColor = SurfaceDark,
-            title = { Text("本当に削除しますか？", color = TextPrimary) },
+            containerColor = ChatSurfaceDark,
+            title = { Text("本当に削除しますか？", color = ChatTextPrimary) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -2552,7 +2589,7 @@ private fun ChatRoomScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmDeleteMsg = null }) { Text("キャンセル", color = TextMuted) }
+                TextButton(onClick = { confirmDeleteMsg = null }) { Text("キャンセル", color = ChatTextMuted) }
             }
         )
     }
