@@ -106,10 +106,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -132,10 +138,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.resume
 
 private val BgDark = Color(0xFF14191F)
 private val SurfaceDark = Color(0xFF1E242B)
@@ -147,6 +157,7 @@ private val TextMuted = Color(0xFF9AA7B2)
 
 private const val RELAY_BASE_URL = "https://kage-relay-chat.anonymous-jp1306.workers.dev"
 private const val NOTIF_CHANNEL_ID = "prima_msg_high"
+private const val POLL_SKIP_DELAY_MS = 500L
 
 private enum class MainTab(val label: String) {
     FRIENDS("友達"),
@@ -200,8 +211,26 @@ private const val KEY_PEER_PUBKEYS = "peer_ec_pubkeys_v1"
 private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
 private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
 
-private val networkExecutor = Executors.newSingleThreadExecutor()
+private val sendExecutor = Executors.newSingleThreadExecutor()
+private val pollExecutor = Executors.newSingleThreadExecutor()
 private val mainHandler = Handler(Looper.getMainLooper())
+private val pollGeneration = AtomicLong(0L)
+private val pollInFlight = AtomicBoolean(false)
+
+private sealed interface PollResult {
+    data class Success(val bodies: List<String>) : PollResult
+    data class HttpError(val code: Int) : PollResult
+    data object NetworkError : PollResult
+    data object Cancelled : PollResult
+    data object Skipped : PollResult
+}
+
+private fun nextPollDelayMs(consecutiveFailures: Int): Long = when {
+    consecutiveFailures <= 0 -> 3_000L
+    consecutiveFailures == 1 -> 6_000L
+    consecutiveFailures == 2 -> 12_000L
+    else -> 30_000L
+}
 
 private fun buildPrimaQrPayload(selfId: String, pubKeyB64: String): String =
     "PRIMA:1:$selfId:$pubKeyB64"
@@ -514,7 +543,7 @@ private fun isValidRelayId(id: String): Boolean =
         id.matches(Regex("^KR-[A-Z0-9]{8,32}$"))
 
 private fun sendRelayPacket(toId: String, bodyJson: JSONObject) {
-    networkExecutor.execute {
+    sendExecutor.execute {
         var conn: HttpURLConnection? = null
         try {
             val url = URL("$RELAY_BASE_URL/send")
@@ -542,35 +571,119 @@ private fun sendRelayPacket(toId: String, bodyJson: JSONObject) {
     }
 }
 
-private fun pollRelayPackets(boxId: String, onMessages: (List<String>) -> Unit) {
-    networkExecutor.execute {
-        val bodies = mutableListOf<String>()
-        var conn: HttpURLConnection? = null
-        try {
-            val encoded = URLEncoder.encode(boxId, "UTF-8")
-            val url = URL("$RELAY_BASE_URL/poll?box=$encoded")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 8000
+private suspend fun pollRelayResult(boxId: String, generation: Long): PollResult {
+    if (!pollInFlight.compareAndSet(false, true)) {
+        return PollResult.Skipped
+    }
+
+    val cancelledFlag = AtomicBoolean(false)
+    val connRef = AtomicReference<HttpURLConnection?>(null)
+    val settled = AtomicBoolean(false)
+    var submittedToExecutor = false
+
+    return try {
+        suspendCancellableCoroutine { cont ->
+            fun finishOnce(result: PollResult): Boolean {
+                if (settled.get()) return false
+                val isValid = !cancelledFlag.get() &&
+                    pollGeneration.get() == generation &&
+                    cont.isActive
+                val finalResult = if (isValid) {
+                    result
+                } else {
+                    PollResult.Cancelled
+                }
+                if (!settled.compareAndSet(false, true)) return false
+                if (cont.isActive) {
+                    cont.resume(finalResult)
+                    return true
+                }
+                return false
             }
-            if (conn.responseCode in 200..299) {
-                val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                val arr = JSONObject(text).optJSONArray("messages")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val b = arr.optJSONObject(i)?.optString("body", "").orEmpty()
-                        if (b.isNotBlank()) bodies.add(b)
+
+            cont.invokeOnCancellation {
+                cancelledFlag.set(true)
+                try {
+                    connRef.getAndSet(null)?.disconnect()
+                } catch (_: Exception) {
+                }
+                finishOnce(PollResult.Cancelled)
+            }
+
+            if (!cont.isActive || cancelledFlag.get() || pollGeneration.get() != generation) {
+                finishOnce(PollResult.Cancelled)
+                return@suspendCancellableCoroutine
+            }
+
+            try {
+                submittedToExecutor = true
+                pollExecutor.execute {
+                    var conn: HttpURLConnection? = null
+                    try {
+                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                            finishOnce(PollResult.Cancelled)
+                            return@execute
+                        }
+                        val bodies = mutableListOf<String>()
+                        val encoded = URLEncoder.encode(boxId, "UTF-8")
+                        val url = URL("$RELAY_BASE_URL/poll?box=$encoded")
+                        conn = (url.openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 8000
+                            readTimeout = 8000
+                        }
+                        connRef.set(conn)
+
+                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                            finishOnce(PollResult.Cancelled)
+                            return@execute
+                        }
+                        val code = conn.responseCode
+                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                            finishOnce(PollResult.Cancelled)
+                            return@execute
+                        }
+                        if (code !in 200..299) {
+                            finishOnce(PollResult.HttpError(code))
+                            return@execute
+                        }
+                        val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                            finishOnce(PollResult.Cancelled)
+                            return@execute
+                        }
+                        val arr = JSONObject(text).optJSONArray("messages")
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val b = arr.optJSONObject(i)?.optString("body", "").orEmpty()
+                                if (b.isNotBlank()) bodies.add(b)
+                            }
+                        }
+                        finishOnce(PollResult.Success(bodies))
+                    } catch (_: Exception) {
+                        if (cancelledFlag.get() || pollGeneration.get() != generation) {
+                            finishOnce(PollResult.Cancelled)
+                        } else {
+                            finishOnce(PollResult.NetworkError)
+                        }
+                    } finally {
+                        connRef.set(null)
+                        try {
+                            conn?.disconnect()
+                        } catch (_: Exception) {
+                        }
+                        pollInFlight.set(false)
                     }
                 }
+            } catch (_: Exception) {
+                submittedToExecutor = false
+                pollInFlight.set(false)
+                finishOnce(PollResult.NetworkError)
             }
-        } catch (_: Exception) {
-            // 次のポーリングで再試行
-        } finally {
-            conn?.disconnect()
         }
-        if (bodies.isNotEmpty()) {
-            mainHandler.post { onMessages(bodies) }
+    } finally {
+        if (!submittedToExecutor) {
+            pollInFlight.set(false)
         }
     }
 }
@@ -749,6 +862,7 @@ private fun PrimaApp(
     onConsumeIncomingQr: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -856,86 +970,123 @@ private fun PrimaApp(
         }
     }
 
-    LaunchedEffect(myInviteCode) {
-        while (true) {
-            pollRelayPackets(myInviteCode) { rawBodies ->
-                var changed = false
-                rawBodies.forEach { raw ->
-                    val json = try { JSONObject(raw) } catch (_: Exception) { null } ?: return@forEach
-                    val type = json.optString("type", "")
-                    val fromId = normalizeId(json.optString("fromId", ""))
-                    if (fromId.isEmpty() || fromId == myInviteCode) return@forEach
+    LaunchedEffect(myInviteCode, lifecycleOwner) {
+        val generation = pollGeneration.incrementAndGet()
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var consecutiveFailures = 0
+            while (currentCoroutineContext().isActive) {
+                val result = pollRelayResult(myInviteCode, generation)
+                if (!currentCoroutineContext().isActive ||
+                    !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                    pollGeneration.get() != generation
+                ) {
+                    break
+                }
 
-                    when (type) {
-                        "friend_request" -> {
-                            val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
-                            val fromPub = json.optString("pubKey", "")
-                            val existingPub = peerPubKeys[fromId]
-                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) return@forEach
-                            if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
-                                pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
-                                showLocalNotification(context, "友達申請", "${fromName}から申請が届きました", fromId.hashCode(), notifPreviewEnabled)
-                                changed = true
+                when (result) {
+                    PollResult.Cancelled -> break
+                    PollResult.Skipped -> {
+                        delay(POLL_SKIP_DELAY_MS)
+                        continue
+                    }
+                    is PollResult.HttpError -> consecutiveFailures += 1
+                    PollResult.NetworkError -> consecutiveFailures += 1
+                    is PollResult.Success -> {
+                        consecutiveFailures = 0
+                        if (result.bodies.isNotEmpty() && pollGeneration.get() == generation) {
+                            var changed = false
+                            result.bodies.forEach { raw ->
+                                if (!currentCoroutineContext().isActive || pollGeneration.get() != generation) return@forEach
+                                val json = try { JSONObject(raw) } catch (_: Exception) { null } ?: return@forEach
+                                val type = json.optString("type", "")
+                                val fromId = normalizeId(json.optString("fromId", ""))
+                                if (fromId.isEmpty() || fromId == myInviteCode) return@forEach
+
+                                when (type) {
+                                    "friend_request" -> {
+                                        val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                                        val fromPub = json.optString("pubKey", "")
+                                        val existingPub = peerPubKeys[fromId]
+                                        if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) return@forEach
+                                        if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
+                                            pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
+                                            showLocalNotification(context, "友達申請", "${fromName}から申請が届きました", fromId.hashCode(), notifPreviewEnabled)
+                                            changed = true
+                                        }
+                                    }
+                                    "friend_accept" -> {
+                                        val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
+                                        val fromPub = json.optString("pubKey", "")
+                                        val existingPub = peerPubKeys[fromId]
+                                        if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) return@forEach
+                                        if (fromPub.isNotBlank()) {
+                                            peerPubKeys[fromId] = fromPub
+                                            saveStringMap(context, KEY_PEER_PUBKEYS, peerPubKeys)
+                                        }
+                                        upsertFriend(friends, fromId, fromName, "E2EE鍵交換完了・相互追加済み", verifiedQr = false)
+                                        ensureAuthToken(context, authTokens, fromId)
+                                        changed = true
+                                    }
+                                    "img_e2ee" -> {
+                                        val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
+                                        if (!senderFriend.verifiedQr) return@forEach
+                                        val peerPub = peerPubKeys[fromId]
+                                        val iv = json.optString("iv", "")
+                                        val ct = json.optString("ct", "")
+                                        val decBytes = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
+                                            decryptBytesFromPeer(myPrivateKey, peerPub, iv, ct)
+                                        } else {
+                                            null
+                                        }
+                                        if (decBytes != null) {
+                                            val saved = if (savePhotosEnabled) saveJpegToGallery(context, decBytes) else false
+                                            val label = if (saved) "写真（保存済み）" else "写真（保存なし）"
+                                            appendIncomingMessage(
+                                                fromId = fromId,
+                                                text = label,
+                                                previewLabel = "[写真]",
+                                                imageB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
+                                            )
+                                        } else {
+                                            appendIncomingMessage(fromId, "[写真復号不可：鍵不一致または未交換]", "[写真]")
+                                        }
+                                        changed = true
+                                    }
+                                    "msg_e2ee" -> {
+                                        val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
+                                        if (!senderFriend.verifiedQr) return@forEach
+                                        val peerPub = peerPubKeys[fromId]
+                                        val iv = json.optString("iv", "")
+                                        val ct = json.optString("ct", "")
+                                        val text = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
+                                            decryptFromPeer(myPrivateKey, peerPub, iv, ct) ?: "[復号失敗：鍵不一致]"
+                                        } else {
+                                            "[復号不可：公開鍵未交換]"
+                                        }
+                                        appendIncomingMessage(fromId, text, text)
+                                        changed = true
+                                    }
+                                    "msg" -> Unit // フェイルクローズ：平文フォールバック破棄
+                                }
+                            }
+                            if (changed &&
+                                currentCoroutineContext().isActive &&
+                                pollGeneration.get() == generation
+                            ) {
+                                saveState(context, friends, messagesByFriend, pendingRequests)
                             }
                         }
-                        "friend_accept" -> {
-                            val fromName = json.optString("fromName", "").ifBlank { "Friend-${fromId.takeLast(4)}" }
-                            val fromPub = json.optString("pubKey", "")
-                            val existingPub = peerPubKeys[fromId]
-                            if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) return@forEach
-                            if (fromPub.isNotBlank()) {
-                                peerPubKeys[fromId] = fromPub
-                                saveStringMap(context, KEY_PEER_PUBKEYS, peerPubKeys)
-                            }
-                            upsertFriend(friends, fromId, fromName, "E2EE鍵交換完了・相互追加済み", verifiedQr = false)
-                            ensureAuthToken(context, authTokens, fromId)
-                            changed = true
-                        }
-                        "img_e2ee" -> {
-                            val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
-                            if (!senderFriend.verifiedQr) return@forEach
-                            val peerPub = peerPubKeys[fromId]
-                            val iv = json.optString("iv", "")
-                            val ct = json.optString("ct", "")
-                            val decBytes = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
-                                decryptBytesFromPeer(myPrivateKey, peerPub, iv, ct)
-                            } else {
-                                null
-                            }
-                            if (decBytes != null) {
-                                val saved = if (savePhotosEnabled) saveJpegToGallery(context, decBytes) else false
-                                val label = if (saved) "写真（保存済み）" else "写真（保存なし）"
-                                appendIncomingMessage(
-                                    fromId = fromId,
-                                    text = label,
-                                    previewLabel = "[写真]",
-                                    imageB64 = Base64.encodeToString(decBytes, Base64.NO_WRAP)
-                                )
-                            } else {
-                                appendIncomingMessage(fromId, "[写真復号不可：鍵不一致または未交換]", "[写真]")
-                            }
-                            changed = true
-                        }
-                        "msg_e2ee" -> {
-                            val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
-                            if (!senderFriend.verifiedQr) return@forEach
-                            val peerPub = peerPubKeys[fromId]
-                            val iv = json.optString("iv", "")
-                            val ct = json.optString("ct", "")
-                            val text = if (!peerPub.isNullOrBlank() && iv.isNotBlank() && ct.isNotBlank()) {
-                                decryptFromPeer(myPrivateKey, peerPub, iv, ct) ?: "[復号失敗：鍵不一致]"
-                            } else {
-                                "[復号不可：公開鍵未交換]"
-                            }
-                            appendIncomingMessage(fromId, text, text)
-                            changed = true
-                        }
-                        "msg" -> Unit // フェイルクローズ：平文フォールバック破棄
                     }
                 }
-                if (changed) saveState(context, friends, messagesByFriend, pendingRequests)
+
+                if (!currentCoroutineContext().isActive ||
+                    !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                    pollGeneration.get() != generation
+                ) {
+                    break
+                }
+                delay(nextPollDelayMs(consecutiveFailures))
             }
-            delay(3000)
         }
     }
 
