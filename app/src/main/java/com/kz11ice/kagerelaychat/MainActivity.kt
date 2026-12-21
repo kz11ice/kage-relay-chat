@@ -65,11 +65,12 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.SentimentSatisfied
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -112,6 +113,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -1592,21 +1594,21 @@ private fun PrimaApp(
                 Surface(color = BgDark, modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
                     Column {
                         Row(
-                            modifier = Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 16.dp),
+                            modifier = Modifier.fillMaxWidth().height(66.dp).padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
                                     modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(12.dp))
                                         .background(AccentTeal.copy(alpha = 0.2f)),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(Icons.Default.Lock, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(20.dp))
                                 }
-                                Spacer(Modifier.width(10.dp))
+                                Spacer(Modifier.width(12.dp))
                                 Column {
                                     Text(
                                         text = if (currentTab == MainTab.TALKS) "PRIMA" else currentTab.label,
@@ -1635,15 +1637,15 @@ private fun PrimaApp(
                                 MainTab.SETTINGS -> Unit
                             }
                         }
-                        HorizontalDivider(color = DividerLight, thickness = 1.dp)
+                        HorizontalDivider(color = DividerLight.copy(alpha = 0.7f), thickness = 1.dp)
                     }
                 }
             },
             bottomBar = {
                 Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
                     Column {
-                        HorizontalDivider(color = DividerLight, thickness = 1.dp)
-                        Row(modifier = Modifier.fillMaxWidth().height(62.dp), verticalAlignment = Alignment.CenterVertically) {
+                        HorizontalDivider(color = DividerLight.copy(alpha = 0.7f), thickness = 1.dp)
+                        Row(modifier = Modifier.fillMaxWidth().height(64.dp), verticalAlignment = Alignment.CenterVertically) {
                             TabItem(Modifier.weight(1f), "友達", currentTab == MainTab.FRIENDS, { Icon(Icons.Default.People, null, tint = it) }) { currentTab = MainTab.FRIENDS }
                             TabItem(Modifier.weight(1f), "トークルーム", currentTab == MainTab.TALKS, { Icon(Icons.Default.ChatBubble, null, tint = it) }) { currentTab = MainTab.TALKS }
                             TabItem(Modifier.weight(1f), "設定", currentTab == MainTab.SETTINGS, { Icon(Icons.Default.Settings, null, tint = it) }) { currentTab = MainTab.SETTINGS }
@@ -1913,7 +1915,7 @@ private fun PrimaApp(
     if (showQrDialog) {
         val qrBitmap = remember(myQrPayload) { generateQrBitmap(myQrPayload, 640) }
         Dialog(onDismissRequest = { showQrDialog = false }) {
-            Surface(color = SurfaceDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Surface(color = SurfaceDark, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1922,7 +1924,7 @@ private fun PrimaApp(
                     Text("自分のQRコード", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
                     Text("相手の純正カメラで読み取り → コピーしてPRIMAに貼付", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                     if (qrBitmap != null) {
-                        Box(modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(Color.White).padding(14.dp)) {
+                        Box(modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Color.White).padding(14.dp)) {
                             Image(bitmap = qrBitmap.asImageBitmap(), contentDescription = "自分のQRコード", modifier = Modifier.size(260.dp))
                         }
                     }
@@ -2087,26 +2089,26 @@ private fun FriendsTab(
     onReject: (PendingRequest) -> Unit,
     onOpenChat: (FriendItem) -> Unit
 ) {
-    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 10.dp)) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 14.dp)) {
         if (pendingRequests.isNotEmpty()) {
             item {
                 Text(
                     text = "承認待ちの申請（${pendingRequests.size}件）",
                     style = MaterialTheme.typography.labelMedium,
                     color = AccentTeal,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
                 )
             }
             items(pendingRequests, key = { "req-${it.fromId}" }) { req ->
                 Surface(
                     color = SurfaceDark,
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(20.dp),
                     border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.5f)),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         AvatarCircle(name = req.fromName, id = req.fromId)
-                        Spacer(Modifier.width(10.dp))
+                        Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(req.fromName, color = TextPrimary, fontWeight = FontWeight.SemiBold)
                             Text(req.fromId, style = MaterialTheme.typography.labelSmall, color = TextMuted)
@@ -2131,20 +2133,20 @@ private fun FriendsTab(
         items(friends, key = { it.id }) { friend ->
             Surface(
                 color = SurfaceDark,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, DividerLight),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 5.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(20.dp))
                     .clickable { onOpenChat(friend) }
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     AvatarCircle(name = friend.name, id = friend.id)
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
                         Text(friend.id, style = MaterialTheme.typography.bodySmall, color = TextMuted)
@@ -2160,32 +2162,32 @@ private fun FriendsTab(
 
 @Composable
 private fun TalksTab(friends: List<FriendItem>, onOpenChat: (FriendItem) -> Unit) {
-    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 10.dp)) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 14.dp)) {
         items(friends, key = { it.id }) { friend ->
             val isHighlighted = friend.unread > 0
             Surface(
                 color = if (isHighlighted) Color.Transparent else SurfaceDark,
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, if (isHighlighted) AccentTeal else DividerLight),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, if (isHighlighted) AccentTeal else DividerLight.copy(alpha = 0.85f)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 5.dp)
-                    .clip(RoundedCornerShape(18.dp))
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(20.dp))
                     .then(if (isHighlighted) Modifier.background(CardActiveBrush) else Modifier)
                     .clickable { onOpenChat(friend) }
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     AvatarCircle(name = friend.name, id = friend.id)
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
                             Text(friend.lastTime, style = MaterialTheme.typography.labelSmall, color = TextMuted)
                         }
-                        Spacer(Modifier.height(3.dp))
+                        Spacer(Modifier.height(4.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = friend.lastMessage,
@@ -2225,18 +2227,18 @@ private fun SettingsTab(
 ) {
     var copiedNotice by remember { mutableStateOf(false) }
 
-    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp)) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 14.dp)) {
         item {
             Surface(
                 color = SurfaceDark,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, DividerLight),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("自分の端末ID（初回固定・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
                     Text(selfId, style = MaterialTheme.typography.bodyMedium, color = AccentTeal)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = { onCopyId(); copiedNotice = true },
                             colors = ButtonDefaults.buttonColors(containerColor = DividerLight, contentColor = TextPrimary)
@@ -2257,20 +2259,20 @@ private fun SettingsTab(
         item {
             Surface(
                 color = SurfaceDark,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, DividerLight),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
             ) {
                 Column {
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("受信写真を端末に保存", color = TextPrimary, fontWeight = FontWeight.Medium)
                             Text(if (savePhotosEnabled) "ON（Pictures/PRIMA に保存）" else "OFF（アプリ内表示のみ）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                         }
                         Switch(checked = savePhotosEnabled, onCheckedChange = onToggleSavePhotos)
                     }
-                    HorizontalDivider(color = DividerLight)
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    HorizontalDivider(color = DividerLight.copy(alpha = 0.7f))
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("通知プレビューを表示", color = TextPrimary, fontWeight = FontWeight.Medium)
                             Text(if (notifPreviewEnabled) "ON（送信者名と本文を表示）" else "OFF（内容を隠す）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
@@ -2283,12 +2285,12 @@ private fun SettingsTab(
         item {
             Surface(
                 color = SurfaceDark,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(20.dp),
                 border = BorderStroke(1.dp, PurgeTitleRed.copy(alpha = 0.5f)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .padding(horizontal = 16.dp, vertical = 5.dp)
+                    .clip(RoundedCornerShape(20.dp))
                     .clickable(onClick = onRequestPurge)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -2300,13 +2302,13 @@ private fun SettingsTab(
         item {
             Surface(
                 color = SurfaceDark,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, DividerLight),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.height(2.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text("リレー通信: $RELAY_BASE_URL（E2EE・写真・通知対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                 }
             }
@@ -2325,6 +2327,7 @@ private fun ChatRoomScreen(
     onSend: (String) -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
+    var showEmojiPicker by remember { mutableStateOf(false) }
     var menuTargetMsg by remember { mutableStateOf<ChatMessage?>(null) }
     var confirmDeleteMsg by remember { mutableStateOf<ChatMessage?>(null) }
     val listState = rememberLazyListState()
@@ -2340,7 +2343,7 @@ private fun ChatRoomScreen(
             Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
                 Column {
                     Row(
-                        modifier = Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 4.dp),
+                        modifier = Modifier.fillMaxWidth().height(62.dp).padding(horizontal = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(onClick = onBack) {
@@ -2356,36 +2359,120 @@ private fun ChatRoomScreen(
                             Icon(Icons.Default.Lock, contentDescription = "E2EE", tint = AccentTeal, modifier = Modifier.padding(end = 14.dp).size(18.dp))
                         }
                     }
-                    HorizontalDivider(color = DividerLight, thickness = 1.dp)
+                    HorizontalDivider(color = DividerLight.copy(alpha = 0.7f), thickness = 1.dp)
                 }
             }
         },
         bottomBar = {
-            Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+            Surface(
+                color = SurfaceDark.copy(alpha = 0.96f),
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
+            ) {
                 Column {
-                    HorizontalDivider(color = DividerLight, thickness = 1.dp)
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onPickImage) { Icon(Icons.Default.Image, "写真送信", tint = AccentTeal) }
-                        OutlinedTextField(
-                            value = draft,
-                            onValueChange = { draft = it },
-                            placeholder = { Text("メッセージ", color = TextMuted) },
-                            modifier = Modifier.weight(1f),
-                            maxLines = 4,
-                            shape = RoundedCornerShape(22.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = AccentTeal,
-                                unfocusedBorderColor = BorderLight,
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary
-                            )
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        IconButton(
-                            onClick = { if (draft.isNotBlank()) { onSend(draft); draft = "" } },
-                            modifier = Modifier.size(48.dp).clip(CircleShape).background(BubblePeer)
+                    HorizontalDivider(color = DividerLight.copy(alpha = 0.7f), thickness = 1.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            color = BgDark,
+                            shape = RoundedCornerShape(28.dp),
+                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, "送信", tint = Color.White)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(
+                                    onClick = { showEmojiPicker = !showEmojiPicker },
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.SentimentSatisfied,
+                                        contentDescription = "絵文字",
+                                        tint = TextMuted,
+                                        modifier = Modifier.size(23.dp)
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = draft,
+                                    onValueChange = { draft = it },
+                                    placeholder = { Text("メッセージを入力...", color = TextMuted) },
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 4,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = Color.Transparent,
+                                        unfocusedBorderColor = Color.Transparent,
+                                        focusedTextColor = TextPrimary,
+                                        unfocusedTextColor = TextPrimary,
+                                        focusedContainerColor = Color.Transparent,
+                                        unfocusedContainerColor = Color.Transparent
+                                    )
+                                )
+                                IconButton(
+                                    onClick = onPickImage,
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Image,
+                                        contentDescription = "写真送信",
+                                        tint = TextPrimary.copy(alpha = 0.88f),
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        IconButton(
+                            onClick = {
+                                if (draft.isNotBlank()) {
+                                    onSend(draft)
+                                    draft = ""
+                                    showEmojiPicker = false
+                                }
+                            },
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(CircleShape)
+                                .background(BubblePeer)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "送信",
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .size(19.dp)
+                                    .graphicsLayer {
+                                        rotationZ = -42f
+                                        translationX = 1.5f
+                                        translationY = -1f
+                                    }
+                            )
+                        }
+                    }
+                    if (showEmojiPicker) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(SurfaceDark)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            listOf("😀", "😂", "👍", "🙏", "🔥", "❤️", "😢", "OK").forEach { emoji ->
+                                Text(
+                                    text = emoji,
+                                    color = TextPrimary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { draft += emoji }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -2395,19 +2482,19 @@ private fun ChatRoomScreen(
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize().padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (friend.verifiedQr) {
                 item {
                     Surface(
                         color = SurfaceDark,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(16.dp),
                         border = BorderStroke(1.dp, DividerLight),
                         modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
@@ -2426,28 +2513,28 @@ private fun ChatRoomScreen(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = arrangement) {
                     Surface(
                         color = bubbleColor,
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(18.dp),
                         border = if (msg.isMine) BorderStroke(1.dp, BorderLight) else null,
                         modifier = Modifier
                             .padding(
                                 start = if (msg.isMine) 0.dp else 56.dp,
                                 end = if (msg.isMine) 56.dp else 0.dp
                             )
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(RoundedCornerShape(18.dp))
                             .combinedClickable(
                                 onClick = {},
                                 onLongClick = { menuTargetMsg = msg }
                             )
                     ) {
-                        Column(modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                             if (bitmap != null) {
                                 Image(
                                     bitmap = bitmap.asImageBitmap(),
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp).clip(RoundedCornerShape(12.dp))
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp).clip(RoundedCornerShape(14.dp))
                                 )
-                                Spacer(Modifier.height(5.dp))
+                                Spacer(Modifier.height(6.dp))
                             }
                             Text(msg.text, color = Color.White)
                             Spacer(Modifier.height(2.dp))
