@@ -102,6 +102,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -124,6 +125,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
@@ -995,7 +997,7 @@ private fun loadStateDekDecrypted(
                 val iv = m.optString("iv", "")
                 val ct = m.optString("ct", "")
                 val decBytes = decryptWithDek(dekRing[dekId], iv, ct)
-                if (decBytes == null) continue // DEK破棄済みは復号不能として除外
+                if (decBytes == null) continue
                 val text = decBytes.toString(Charsets.UTF_8)
 
                 val imgDekId = m.optString("imgDekId", "")
@@ -1436,7 +1438,7 @@ private fun PrimaApp(
                                         appendIncomingMessage(msgId, fromId, text, text)
                                         changed = true
                                     }
-                                    "msg" -> Unit // フェイルクローズ：平文フォールバック破棄
+                                    "msg" -> Unit
                                 }
                             }
                             if (changed &&
@@ -1967,9 +1969,10 @@ private fun SkullOutlineIcon(modifier: Modifier = Modifier, color: Color) {
     Canvas(modifier = modifier) {
         val strokeWidth = size.minDimension * 0.085f
         val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val noseStroke = Stroke(width = strokeWidth * 0.7f, cap = StrokeCap.Round, join = StrokeJoin.Round)
         val craniumPath = Path().apply {
             addArc(
-                rect = androidx.compose.ui.geometry.Rect(
+                rect = Rect(
                     left = size.width * 0.18f,
                     top = size.height * 0.10f,
                     right = size.width * 0.82f,
@@ -2008,15 +2011,13 @@ private fun SkullOutlineIcon(modifier: Modifier = Modifier, color: Color) {
             strokeWidth = strokeWidth * 0.7f
         )
         drawArc(
-            rect = androidx.compose.ui.geometry.Rect(
-                Offset(size.width * 0.44f, size.height * 0.56f),
-                Size(size.width * 0.12f, size.height * 0.12f)
-            ),
-            startAngleDegrees = 0f,
-            sweepAngleDegrees = 360f,
-            useCenter = false,
             color = color,
-            style = stroke * 0.7f
+            startAngle = 0f,
+            sweepAngle = 360f,
+            useCenter = false,
+            topLeft = Offset(size.width * 0.44f, size.height * 0.56f),
+            size = Size(size.width * 0.12f, size.height * 0.12f),
+            style = noseStroke
         )
     }
 }
