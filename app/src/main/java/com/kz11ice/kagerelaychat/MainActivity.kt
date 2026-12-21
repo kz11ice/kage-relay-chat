@@ -1972,7 +1972,7 @@ private fun SkullOutlineIcon(modifier: Modifier = Modifier, color: Color) {
         val noseStroke = Stroke(width = strokeWidth * 0.7f, cap = StrokeCap.Round, join = StrokeJoin.Round)
         val craniumPath = Path().apply {
             addArc(
-                rect = Rect(
+                Rect(
                     left = size.width * 0.18f,
                     top = size.height * 0.10f,
                     right = size.width * 0.82f,
