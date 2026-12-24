@@ -135,6 +135,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import io.getstream.webrtc.android.AudioDeviceModule
+import io.getstream.webrtc.android.PeerConnectionFactory
+import io.getstream.webrtc.android.audio.JavaAudioDeviceModule
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -147,19 +150,16 @@ import org.webrtc.AudioTrack
 import org.webrtc.CandidatePairChangeEvent
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
+import org.webrtc.IceConnectionState
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
-import org.webrtc.PeerConnection.IceConnectionState
 import org.webrtc.PeerConnection.IceServer
 import org.webrtc.PeerConnection.RTCConfiguration
 import org.webrtc.PeerConnection.SdpSemantics
-import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
-import org.webrtc.audio.AudioDeviceModule
-import org.webrtc.audio.JavaAudioDeviceModule
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -318,9 +318,11 @@ private const val KEY_PURGED_LOCKOUT = "purged_lockout_v1"
 
 private val sendExecutor = Executors.newSingleThreadExecutor()
 private val pollExecutor = Executors.newSingleThreadExecutor()
+private val rtcExecutor = Executors.newSingleThreadExecutor()
 private val pollGeneration = AtomicLong(0L)
 private val pollInFlight = AtomicBoolean(false)
 
+// オンメモリ通話マネージャ（ディスク永続化なし・パージ時に即破棄）
 private object EphemeralCallEngine {
     private val lock = Any()
     private var factory: PeerConnectionFactory? = null
@@ -344,8 +346,9 @@ private object EphemeralCallEngine {
                 .builder(context.applicationContext)
                 .createInitializationOptions()
             PeerConnectionFactory.initialize(initOpts)
+            val options = PeerConnectionFactory.Options()
             val f = PeerConnectionFactory.builder()
-                .setOptions(PeerConnectionFactory.Options())
+                .setOptions(options)
                 .setAudioDeviceModule(adm)
                 .createPeerConnectionFactory()
             audioDeviceModule = adm
@@ -396,7 +399,8 @@ private object EphemeralCallEngine {
                 override fun onCandidatePairChange(event: CandidatePairChangeEvent?) {}
             }
             val pc = f.createPeerConnection(config, observer) ?: return false
-            val src = f.createAudioSource(MediaConstraints())
+            val audioConstraints = MediaConstraints()
+            val src = f.createAudioSource(audioConstraints)
             val track = f.createAudioTrack("prima_audio_${UUID.randomUUID()}", src).apply {
                 setEnabled(true)
             }
@@ -616,6 +620,7 @@ private fun purgeAppFileCaches(context: Context) {
     deleteChildrenRecursively(context.externalCacheDir)
 }
 
+// Android Keystore による DEK リング保護
 private fun getOrCreateKeystoreWrapKey(): SecretKey? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
     return try {
@@ -886,6 +891,7 @@ private fun ensureNotificationChannel(context: Context) {
     }
 }
 
+// 通知領域に本文・名前を一切渡さない（Wake-only 固定文言）
 private fun showBlindNotification(context: Context, notifyId: Int) {
     if (isPurgedLocked(context)) return
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1586,9 +1592,9 @@ private fun PrimaApp(
     var showPurgeStep1Dialog by remember { mutableStateOf(false) }
     var showPurgeStep2Dialog by remember { mutableStateOf(false) }
 
+    // オンメモリ通話状態（履歴・ログは保存しない）
     var callUi by remember { mutableStateOf<CallSessionUi?>(null) }
     var pendingCallFriend by remember { mutableStateOf<FriendItem?>(null) }
-    var pendingIncomingOffer by remember { mutableStateOf<Pair<CallSessionUi, String>?>(null) }
 
     val friends = remember {
         mutableStateListOf<FriendItem>().apply {
@@ -1744,6 +1750,7 @@ private fun PrimaApp(
         }
     }
 
+    var pendingIncomingOffer by remember { mutableStateOf<Pair<CallSessionUi, String>?>(null) }
     val acceptMicPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -2310,6 +2317,7 @@ private fun PrimaApp(
         }
     }
 
+    // オンメモリ通話オーバーレイ（履歴・ログは保存しない）
     val currentCall = callUi
     if (currentCall != null) {
         CallOverlayDialog(
