@@ -20,6 +20,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -142,7 +144,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.KeyFactory
+import java.security.KeyPair
 import java.security.KeyPairGenerator
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
@@ -161,6 +165,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resume
@@ -208,6 +214,8 @@ private const val RELAY_BASE_URL = "https://kage-relay-chat.anonymous-jp1306.wor
 private const val NOTIF_CHANNEL_ID = "prima_msg_high"
 private const val POLL_SKIP_DELAY_MS = 500L
 private const val SEEN_MSG_ID_LIMIT = 500
+private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+private const val KEYSTORE_DEK_WRAP_ALIAS = "PRIMA_DEK_WRAP_KEY_V1"
 
 private enum class MainTab(val label: String) {
     FRIENDS("友達"),
@@ -264,6 +272,7 @@ private const val KEY_SAVE_PHOTOS = "pref_save_photos_v1"
 private const val KEY_NOTIF_PREVIEW = "pref_notif_preview_v1"
 private const val KEY_SEEN_MSG_IDS = "seen_msg_ids_v1"
 private const val KEY_DEK_RING = "dek_ring_v1"
+private const val KEY_DEK_RING_ENC = "dek_ring_keystore_enc_v1"
 private const val KEY_PURGED_LOCKOUT = "purged_lockout_v1"
 
 private val sendExecutor = Executors.newSingleThreadExecutor()
@@ -326,9 +335,42 @@ private fun purgeAppFileCaches(context: Context) {
     deleteChildrenRecursively(context.externalCacheDir)
 }
 
-private fun loadDekRing(context: Context): MutableMap<String, ByteArray> {
-    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .getString(KEY_DEK_RING, null) ?: return mutableMapOf()
+// Android Keystore による DEK リング保護
+private fun getOrCreateKeystoreWrapKey(): SecretKey? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+    return try {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existing = ks.getEntry(KEYSTORE_DEK_WRAP_ALIAS, null) as? KeyStore.SecretKeyEntry
+        if (existing != null) return existing.secretKey
+
+        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            KEYSTORE_DEK_WRAP_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        kg.init(spec)
+        kg.generateKey()
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun deleteKeystoreWrapKey() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    try {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (ks.containsAlias(KEYSTORE_DEK_WRAP_ALIAS)) {
+            ks.deleteEntry(KEYSTORE_DEK_WRAP_ALIAS)
+        }
+    } catch (_: Exception) {
+    }
+}
+
+private fun parseDekRingJson(raw: String): MutableMap<String, ByteArray> {
     return try {
         val obj = JSONObject(raw)
         val out = mutableMapOf<String, ByteArray>()
@@ -344,13 +386,59 @@ private fun loadDekRing(context: Context): MutableMap<String, ByteArray> {
     }
 }
 
+private fun loadDekRing(context: Context): MutableMap<String, ByteArray> {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val encRaw = prefs.getString(KEY_DEK_RING_ENC, null)
+    if (!encRaw.isNullOrBlank()) {
+        val key = getOrCreateKeystoreWrapKey()
+        if (key != null) {
+            try {
+                val encObj = JSONObject(encRaw)
+                val iv = Base64.decode(encObj.optString("iv", ""), Base64.NO_WRAP)
+                val ct = Base64.decode(encObj.optString("ct", ""), Base64.NO_WRAP)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                val plainJson = cipher.doFinal(ct).toString(Charsets.UTF_8)
+                return parseDekRingJson(plainJson)
+            } catch (_: Exception) {
+                return mutableMapOf()
+            }
+        }
+    }
+    // 旧平文保存からの移行（読み込み後に削除）
+    val legacyRaw = prefs.getString(KEY_DEK_RING, null) ?: return mutableMapOf()
+    val migrated = parseDekRingJson(legacyRaw)
+    if (migrated.isNotEmpty()) {
+        saveDekRing(context, migrated)
+        prefs.edit().remove(KEY_DEK_RING).apply()
+    }
+    return migrated
+}
+
 private fun saveDekRing(context: Context, ring: Map<String, ByteArray>) {
     val obj = JSONObject()
     ring.forEach { (k, bytes) -> obj.put(k, Base64.encodeToString(bytes, Base64.NO_WRAP)) }
-    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .putString(KEY_DEK_RING, obj.toString())
-        .apply()
+    val plainBytes = obj.toString().toByteArray(Charsets.UTF_8)
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val key = getOrCreateKeystoreWrapKey()
+    if (key != null) {
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val ct = cipher.doFinal(plainBytes)
+            val wrapped = JSONObject().apply {
+                put("iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                put("ct", Base64.encodeToString(ct, Base64.NO_WRAP))
+            }
+            prefs.edit()
+                .remove(KEY_DEK_RING)
+                .putString(KEY_DEK_RING_ENC, wrapped.toString())
+                .apply()
+            return
+        } catch (_: Exception) {
+        }
+    }
+    prefs.edit().putString(KEY_DEK_RING, obj.toString()).apply()
 }
 
 private fun createDek(context: Context, ring: MutableMap<String, ByteArray>): String {
@@ -511,7 +599,7 @@ private fun ensureNotificationChannel(context: Context) {
             "メッセージ通知",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "PRIMAの新着メッセージと申請"
+            description = "PRIMAの新着通知（本文なし）"
             enableVibration(true)
             setSound(soundUri, attrs)
         }
@@ -519,13 +607,8 @@ private fun ensureNotificationChannel(context: Context) {
     }
 }
 
-private fun showLocalNotification(
-    context: Context,
-    title: String,
-    body: String,
-    notifyId: Int,
-    showPreview: Boolean
-) {
+// 通知領域に本文・名前を一切渡さない（Wake-only 固定文言）
+private fun showBlindNotification(context: Context, notifyId: Int) {
     if (isPurgedLocked(context)) return
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val granted = context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
@@ -550,8 +633,8 @@ private fun showLocalNotification(
     }
     val notification = builder
         .setSmallIcon(R.drawable.app_icon)
-        .setContentTitle(if (showPreview) title else "PRIMA")
-        .setContentText(if (showPreview) body else "新着メッセージがあります")
+        .setContentTitle("PRIMA")
+        .setContentText("新着メッセージがあります")
         .setAutoCancel(true)
         .setContentIntent(pi)
         .build()
@@ -610,6 +693,12 @@ private fun getOrCreateSelfId(context: Context): String {
     return newId
 }
 
+private fun generateEcKeyPair(): KeyPair {
+    val kpg = KeyPairGenerator.getInstance("EC")
+    kpg.initialize(ECGenParameterSpec("secp256r1"))
+    return kpg.generateKeyPair()
+}
+
 private fun getOrCreateSelfKeyPair(context: Context): Pair<PrivateKey?, String> {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     if (prefs.getBoolean(KEY_PURGED_LOCKOUT, false)) return null to ""
@@ -620,9 +709,7 @@ private fun getOrCreateSelfKeyPair(context: Context): Pair<PrivateKey?, String> 
         val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(privB64, Base64.NO_WRAP)))
         return priv to pubB64
     }
-    val kpg = KeyPairGenerator.getInstance("EC")
-    kpg.initialize(ECGenParameterSpec("secp256r1"))
-    val kp = kpg.generateKeyPair()
+    val kp = generateEcKeyPair()
     val newPrivB64 = Base64.encodeToString(kp.private.encoded, Base64.NO_WRAP)
     val newPubB64 = Base64.encodeToString(kp.public.encoded, Base64.NO_WRAP)
     prefs.edit()
@@ -659,29 +746,44 @@ private fun saveStringMap(context: Context, key: String, map: Map<String, String
         .apply()
 }
 
-private fun deriveSharedAesKey(selfPrivate: PrivateKey, peerPubB64: String): SecretKeySpec? {
+private fun deriveEcdhAesKey(
+    privateKey: PrivateKey,
+    peerPubB64: String,
+    contextTag: String
+): SecretKeySpec? {
     return try {
         val kf = KeyFactory.getInstance("EC")
         val peerPub: PublicKey = kf.generatePublic(X509EncodedKeySpec(Base64.decode(peerPubB64, Base64.NO_WRAP)))
         val ka = KeyAgreement.getInstance("ECDH")
-        ka.init(selfPrivate)
+        ka.init(privateKey)
         ka.doPhase(peerPub, true)
         val secret = ka.generateSecret()
-        val digest = MessageDigest.getInstance("SHA-256").digest(secret)
-        SecretKeySpec(digest, "AES")
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(contextTag.toByteArray(Charsets.UTF_8))
+        md.update(secret)
+        SecretKeySpec(md.digest(), "AES")
     } catch (_: Exception) {
         null
     }
 }
 
-private fun encryptBytesForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainBytes: ByteArray): JSONObject? {
-    val key = deriveSharedAesKey(selfPrivate, peerPubB64) ?: return null
+// 1通ごとのエフェメラル鍵（ephPub）で暗号化＋AADで文脈固定
+private fun encryptEphemeralForPeer(
+    peerPubB64: String,
+    plainBytes: ByteArray,
+    aadText: String
+): JSONObject? {
     return try {
+        val eph = generateEcKeyPair()
+        val ephPubB64 = Base64.encodeToString(eph.public.encoded, Base64.NO_WRAP)
+        val key = deriveEcdhAesKey(eph.private, peerPubB64, "PRIMA_EPH_V1|$aadText") ?: return null
         val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(aadText.toByteArray(Charsets.UTF_8))
         val ct = cipher.doFinal(plainBytes)
         JSONObject().apply {
+            put("ephPub", ephPubB64)
             put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
             put("ct", Base64.encodeToString(ct, Base64.NO_WRAP))
         }
@@ -690,8 +792,36 @@ private fun encryptBytesForPeer(selfPrivate: PrivateKey, peerPubB64: String, pla
     }
 }
 
-private fun decryptBytesFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): ByteArray? {
-    val key = deriveSharedAesKey(selfPrivate, peerPubB64) ?: return null
+private fun decryptEphemeralFromPeer(
+    selfPrivate: PrivateKey,
+    ephPubB64: String,
+    ivB64: String,
+    ctB64: String,
+    aadText: String
+): ByteArray? {
+    if (ephPubB64.isBlank() || ivB64.isBlank() || ctB64.isBlank()) return null
+    val key = deriveEcdhAesKey(selfPrivate, ephPubB64, "PRIMA_EPH_V1|$aadText") ?: return null
+    return try {
+        val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+        val ct = Base64.decode(ctB64, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(aadText.toByteArray(Charsets.UTF_8))
+        cipher.doFinal(ct)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+// 旧フォーマット（静的ECDH）の復号フォールバック
+private fun decryptLegacyStaticFromPeer(
+    selfPrivate: PrivateKey,
+    peerPubB64: String,
+    ivB64: String,
+    ctB64: String
+): ByteArray? {
+    if (peerPubB64.isBlank() || ivB64.isBlank() || ctB64.isBlank()) return null
+    val key = deriveEcdhAesKey(selfPrivate, peerPubB64, "") ?: return null
     return try {
         val iv = Base64.decode(ivB64, Base64.NO_WRAP)
         val ct = Base64.decode(ctB64, Base64.NO_WRAP)
@@ -702,12 +832,6 @@ private fun decryptBytesFromPeer(selfPrivate: PrivateKey, peerPubB64: String, iv
         null
     }
 }
-
-private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainText: String): JSONObject? =
-    encryptBytesForPeer(selfPrivate, peerPubB64, plainText.toByteArray(Charsets.UTF_8))
-
-private fun decryptFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): String? =
-    decryptBytesFromPeer(selfPrivate, peerPubB64, ivB64, ctB64)?.toString(Charsets.UTF_8)
 
 private fun compressUriToJpegBytes(context: Context, uri: Uri, maxSide: Int = 900, quality: Int = 70): ByteArray? {
     return try {
@@ -1076,6 +1200,7 @@ private fun executePurgeLockout(
 ) {
     pollGeneration.incrementAndGet()
     shredAllDeks(context, dekRing)
+    deleteKeystoreWrapKey()
     peerPubKeys.clear()
     seenMsgQueue.clear()
     seenMsgSet.clear()
@@ -1145,7 +1270,7 @@ private fun PrimaApp(
     }
 
     var savePhotosEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_SAVE_PHOTOS, false)) }
-    var notifPreviewEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_NOTIF_PREVIEW, true)) }
+    var notifPreviewEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_NOTIF_PREVIEW, false)) }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -1225,13 +1350,12 @@ private fun PrimaApp(
         )
         messagesVersion += 1
         val idx = friends.indexOfFirst { it.id == fromId }
-        val senderName = if (idx >= 0) friends[idx].name else "Friend-${fromId.takeLast(4)}"
         if (idx >= 0) {
             val unread = if (activeChatFriendId == fromId) 0 else friends[idx].unread + 1
             friends[idx] = friends[idx].copy(lastMessage = previewLabel, lastTime = timeStr, unread = unread)
         }
         if (activeChatFriendId != fromId) {
-            showLocalNotification(context, senderName, previewLabel, fromId.hashCode(), notifPreviewEnabled)
+            showBlindNotification(context, fromId.hashCode())
         } else {
             cancelNotificationById(context, fromId.hashCode())
         }
@@ -1368,7 +1492,7 @@ private fun PrimaApp(
                                         if (!existingPub.isNullOrBlank() && fromPub.isNotBlank() && existingPub != fromPub) return@forEach
                                         if (friends.none { it.id == fromId } && pendingRequests.none { it.fromId == fromId }) {
                                             pendingRequests.add(0, PendingRequest(fromId, fromName, fromPub, nowTimeString()))
-                                            showLocalNotification(context, "友達申請", "${fromName}から申請が届きました", fromId.hashCode(), notifPreviewEnabled)
+                                            showBlindNotification(context, fromId.hashCode())
                                             changed = true
                                         }
                                     }
@@ -1388,8 +1512,12 @@ private fun PrimaApp(
                                         val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
                                         if (!senderFriend.verifiedQr) return@forEach
                                         val peerPub = peerPubKeys[fromId]
-                                        val decBytes = if (!peerPub.isNullOrBlank()) {
-                                            decryptBytesFromPeer(privKey, peerPub, json.optString("iv", ""), json.optString("ct", ""))
+                                        val ephPub = json.optString("ephPub", "")
+                                        val aad = "$fromId|$myInviteCode|$msgId|img_e2ee"
+                                        val decBytes = if (ephPub.isNotBlank()) {
+                                            decryptEphemeralFromPeer(privKey, ephPub, json.optString("iv", ""), json.optString("ct", ""), aad)
+                                        } else if (!peerPub.isNullOrBlank()) {
+                                            decryptLegacyStaticFromPeer(privKey, peerPub, json.optString("iv", ""), json.optString("ct", ""))
                                         } else null
                                         if (decBytes != null) {
                                             val saved = if (savePhotosEnabled) saveJpegToGallery(context, decBytes) else false
@@ -1414,11 +1542,14 @@ private fun PrimaApp(
                                         val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
                                         if (!senderFriend.verifiedQr) return@forEach
                                         val peerPub = peerPubKeys[fromId]
-                                        val text = if (!peerPub.isNullOrBlank()) {
-                                            decryptFromPeer(privKey, peerPub, json.optString("iv", ""), json.optString("ct", "")) ?: "[復号失敗：鍵不一致]"
-                                        } else {
-                                            "[復号不可：公開鍵未交換]"
-                                        }
+                                        val ephPub = json.optString("ephPub", "")
+                                        val aad = "$fromId|$myInviteCode|$msgId|msg_e2ee"
+                                        val decBytes = if (ephPub.isNotBlank()) {
+                                            decryptEphemeralFromPeer(privKey, ephPub, json.optString("iv", ""), json.optString("ct", ""), aad)
+                                        } else if (!peerPub.isNullOrBlank()) {
+                                            decryptLegacyStaticFromPeer(privKey, peerPub, json.optString("iv", ""), json.optString("ct", ""))
+                                        } else null
+                                        val text = decBytes?.toString(Charsets.UTF_8) ?: "[復号不可：鍵不一致または未交換]"
                                         appendIncomingMessage(msgId, fromId, text, text)
                                         changed = true
                                     }
@@ -1458,14 +1589,15 @@ private fun PrimaApp(
             contract = ActivityResultContracts.PickVisualMedia()
         ) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
-            val privKey = myPrivateKey ?: return@rememberLauncherForActivityResult
             if (!activeFriend.verifiedQr) {
                 scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
                 return@rememberLauncherForActivityResult
             }
             val peerPub = peerPubKeys[activeFriend.id] ?: return@rememberLauncherForActivityResult
             val jpegBytes = compressUriToJpegBytes(context, uri) ?: return@rememberLauncherForActivityResult
-            val enc = encryptBytesForPeer(privKey, peerPub, jpegBytes) ?: return@rememberLauncherForActivityResult
+            val msgId = newMsgId()
+            val aad = "$myInviteCode|${activeFriend.id}|$msgId|img_e2ee"
+            val enc = encryptEphemeralForPeer(peerPub, jpegBytes, aad) ?: return@rememberLauncherForActivityResult
             appendOutgoingMessage(
                 friendId = activeFriend.id,
                 text = "写真（保存なし）",
@@ -1474,7 +1606,8 @@ private fun PrimaApp(
                 packet = JSONObject().apply {
                     put("type", "img_e2ee")
                     put("fromId", myInviteCode)
-                    put("msgId", newMsgId())
+                    put("msgId", msgId)
+                    put("ephPub", enc.optString("ephPub", ""))
                     put("iv", enc.optString("iv", ""))
                     put("ct", enc.optString("ct", ""))
                 }
@@ -1492,13 +1625,15 @@ private fun PrimaApp(
             onSend = { text ->
                 val trimmed = text.trim()
                 if (trimmed.isEmpty()) return@ChatRoomScreen
-                val privKey = myPrivateKey ?: return@ChatRoomScreen
                 if (!activeFriend.verifiedQr) {
                     scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に送信できます") }
                     return@ChatRoomScreen
                 }
                 val peerPub = peerPubKeys[activeFriend.id] ?: return@ChatRoomScreen
-                val enc = encryptForPeer(privKey, peerPub, trimmed) ?: return@ChatRoomScreen
+                val msgId = newMsgId()
+                val aad = "$myInviteCode|${activeFriend.id}|$msgId|msg_e2ee"
+                val enc = encryptEphemeralForPeer(peerPub, trimmed.toByteArray(Charsets.UTF_8), aad)
+                    ?: return@ChatRoomScreen
                 appendOutgoingMessage(
                     friendId = activeFriend.id,
                     text = trimmed,
@@ -1506,7 +1641,8 @@ private fun PrimaApp(
                     packet = JSONObject().apply {
                         put("type", "msg_e2ee")
                         put("fromId", myInviteCode)
-                        put("msgId", newMsgId())
+                        put("msgId", msgId)
+                        put("ephPub", enc.optString("ephPub", ""))
                         put("iv", enc.optString("iv", ""))
                         put("ct", enc.optString("ct", ""))
                     }
@@ -2142,8 +2278,8 @@ private fun SettingsTab(
                     HorizontalDivider(color = DividerLight.copy(alpha = 0.7f))
                     Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("通知プレビューを表示", color = TextPrimary, fontWeight = FontWeight.Medium)
-                            Text(if (notifPreviewEnabled) "ON（送信者名と本文を表示）" else "OFF（内容を隠す）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                            Text("通知プレビュー（平文秘匿固定）", color = TextPrimary, fontWeight = FontWeight.Medium)
+                            Text(if (notifPreviewEnabled) "固定文言モード（本文・名前は非表示）" else "完全秘匿モード（本文・名前は非表示）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                         }
                         Switch(checked = notifPreviewEnabled, onCheckedChange = onToggleNotifPreview)
                     }
@@ -2159,7 +2295,7 @@ private fun SettingsTab(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("パージ（完全封鎖）", color = PurgeTitleRed, fontWeight = FontWeight.SemiBold)
-                    Text("ID・友達・履歴・鍵を一括破棄し使用不能にします", style = MaterialTheme.typography.bodySmall, color = PurgeBodyRed)
+                    Text("ID・友達・履歴・鍵・Keystoreを一括破棄し使用不能にします", style = MaterialTheme.typography.bodySmall, color = PurgeBodyRed)
                 }
             }
         }
@@ -2173,7 +2309,7 @@ private fun SettingsTab(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
                     Spacer(Modifier.height(4.dp))
-                    Text("リレー通信: $RELAY_BASE_URL（E2EE・写真・通知対応）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    Text("リレー通信: $RELAY_BASE_URL（Ephemeral ECDH・Keystore DEK・Blind通知）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                 }
             }
         }
