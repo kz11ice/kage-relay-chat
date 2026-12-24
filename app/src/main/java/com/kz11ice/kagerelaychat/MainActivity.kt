@@ -135,9 +135,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
-import io.getstream.webrtc.android.AudioDeviceModule
-import io.getstream.webrtc.android.PeerConnectionFactory
-import io.getstream.webrtc.android.audio.JavaAudioDeviceModule
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -150,16 +147,19 @@ import org.webrtc.AudioTrack
 import org.webrtc.CandidatePairChangeEvent
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
-import org.webrtc.IceConnectionState
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
+import org.webrtc.PeerConnection.IceConnectionState
 import org.webrtc.PeerConnection.IceServer
 import org.webrtc.PeerConnection.RTCConfiguration
 import org.webrtc.PeerConnection.SdpSemantics
+import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.audio.AudioDeviceModule
+import org.webrtc.audio.JavaAudioDeviceModule
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -416,6 +416,9 @@ private object EphemeralCallEngine {
             false
         }
     }
+
+    fun activeCallId(): String = synchronized(lock) { currentCallId }
+    fun activePeerId(): String = synchronized(lock) { currentPeerId }
 
     fun createOffer(onReady: (SessionDescription) -> Unit) = synchronized(lock) {
         val pc = peerConnection ?: return
