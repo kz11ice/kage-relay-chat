@@ -318,11 +318,9 @@ private const val KEY_PURGED_LOCKOUT = "purged_lockout_v1"
 
 private val sendExecutor = Executors.newSingleThreadExecutor()
 private val pollExecutor = Executors.newSingleThreadExecutor()
-private val rtcExecutor = Executors.newSingleThreadExecutor()
 private val pollGeneration = AtomicLong(0L)
 private val pollInFlight = AtomicBoolean(false)
 
-// オンメモリ通話マネージャ（ディスク永続化なし・パージ時に即破棄）
 private object EphemeralCallEngine {
     private val lock = Any()
     private var factory: PeerConnectionFactory? = null
@@ -346,9 +344,8 @@ private object EphemeralCallEngine {
                 .builder(context.applicationContext)
                 .createInitializationOptions()
             PeerConnectionFactory.initialize(initOpts)
-            val options = PeerConnectionFactory.Options()
             val f = PeerConnectionFactory.builder()
-                .setOptions(options)
+                .setOptions(PeerConnectionFactory.Options())
                 .setAudioDeviceModule(adm)
                 .createPeerConnectionFactory()
             audioDeviceModule = adm
@@ -399,8 +396,7 @@ private object EphemeralCallEngine {
                 override fun onCandidatePairChange(event: CandidatePairChangeEvent?) {}
             }
             val pc = f.createPeerConnection(config, observer) ?: return false
-            val audioConstraints = MediaConstraints()
-            val src = f.createAudioSource(audioConstraints)
+            val src = f.createAudioSource(MediaConstraints())
             val track = f.createAudioTrack("prima_audio_${UUID.randomUUID()}", src).apply {
                 setEnabled(true)
             }
@@ -420,9 +416,6 @@ private object EphemeralCallEngine {
             false
         }
     }
-
-    fun activeCallId(): String = synchronized(lock) { currentCallId }
-    fun activePeerId(): String = synchronized(lock) { currentPeerId }
 
     fun createOffer(onReady: (SessionDescription) -> Unit) = synchronized(lock) {
         val pc = peerConnection ?: return
@@ -620,7 +613,6 @@ private fun purgeAppFileCaches(context: Context) {
     deleteChildrenRecursively(context.externalCacheDir)
 }
 
-// Android Keystore による DEK リング保護
 private fun getOrCreateKeystoreWrapKey(): SecretKey? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
     return try {
@@ -891,7 +883,6 @@ private fun ensureNotificationChannel(context: Context) {
     }
 }
 
-// 通知領域に本文・名前を一切渡さない（Wake-only 固定文言）
 private fun showBlindNotification(context: Context, notifyId: Int) {
     if (isPurgedLocked(context)) return
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1592,9 +1583,9 @@ private fun PrimaApp(
     var showPurgeStep1Dialog by remember { mutableStateOf(false) }
     var showPurgeStep2Dialog by remember { mutableStateOf(false) }
 
-    // オンメモリ通話状態（履歴・ログは保存しない）
     var callUi by remember { mutableStateOf<CallSessionUi?>(null) }
     var pendingCallFriend by remember { mutableStateOf<FriendItem?>(null) }
+    var pendingIncomingOffer by remember { mutableStateOf<Pair<CallSessionUi, String>?>(null) }
 
     val friends = remember {
         mutableStateListOf<FriendItem>().apply {
@@ -1750,7 +1741,6 @@ private fun PrimaApp(
         }
     }
 
-    var pendingIncomingOffer by remember { mutableStateOf<Pair<CallSessionUi, String>?>(null) }
     val acceptMicPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -2317,7 +2307,6 @@ private fun PrimaApp(
         }
     }
 
-    // オンメモリ通話オーバーレイ（履歴・ログは保存しない）
     val currentCall = callUi
     if (currentCall != null) {
         CallOverlayDialog(
@@ -2484,4 +2473,749 @@ private fun PrimaApp(
                             code.isEmpty() -> statusMsg = "PRIMA:1:... または ID を貼り付けてください"
                             code == myInviteCode -> statusMsg = "自分のIDは追加できません"
                             !isValidRelayId(code) -> statusMsg = "形式が正しくありません（PRIMA:1:... または KR-...）"
-                            friends.any { it.id == code } -> statusMsg = "すでに
+                            friends.any { it.id == code } -> statusMsg = "すでに登録済みです（上書きしません）"
+                            else -> {
+                                val display = "Friend-${code.takeLast(4)}"
+                                upsertFriend(friends, code, display, "申請中（相手の承認待ち）", verifiedQr = false)
+                                saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
+                                sendRelayPacket(
+                                    context,
+                                    code,
+                                    JSONObject().apply {
+                                        put("type", "friend_request")
+                                        put("fromId", myInviteCode)
+                                        put("msgId", newMsgId())
+                                        put("fromName", "Friend-${myInviteCode.takeLast(4)}")
+                                        put("pubKey", myPublicKeyB64)
+                                    }
+                                )
+                                showAddSheet = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.White)
+                ) { Text("検証して追加") }
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+
+    if (showQrDialog) {
+        val qrBitmap = remember(myQrPayload) { generateQrBitmap(myQrPayload, 640) }
+        Dialog(onDismissRequest = { showQrDialog = false }) {
+            Surface(color = SurfaceDark, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("自分のQRコード", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    Text("相手の純正カメラで読み取り → コピーしてPRIMAに貼付", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    if (qrBitmap != null) {
+                        Box(modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Color.White).padding(14.dp)) {
+                            Image(bitmap = qrBitmap.asImageBitmap(), contentDescription = "自分のQRコード", modifier = Modifier.size(260.dp))
+                        }
+                    }
+                    Text(myInviteCode, style = MaterialTheme.typography.labelMedium, color = AccentTeal)
+                    Button(onClick = { showQrDialog = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.White)) {
+                        Text("閉じる")
+                    }
+                }
+            }
+        }
+    }
+
+    val candidate = scannedCandidate
+    if (candidate != null) {
+        val safetyNumber = remember(myInviteCode, myPublicKeyB64, candidate.id, candidate.pubKeyB64) {
+            computeSafetyNumber(myInviteCode, myPublicKeyB64, candidate.id, candidate.pubKeyB64)
+        }
+        AlertDialog(
+            onDismissRequest = { scannedCandidate = null },
+            containerColor = SurfaceDark,
+            title = { Text("QR検証済みで追加しますか？", color = TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("ID: ${candidate.id}", color = AccentTeal, style = MaterialTheme.typography.bodyMedium)
+                    Text("安全番号: $safetyNumber", color = TextPrimary, style = MaterialTheme.typography.labelLarge)
+                    Text("相手側もあなたのQRを読むと相互通信が解禁されます。", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val existingPub = peerPubKeys[candidate.id]
+                        scannedCandidate = null
+                        if (!existingPub.isNullOrBlank() && existingPub != candidate.pubKeyB64) {
+                            scope.launch { snackbarHostState.showSnackbar("登録済みの公開鍵と一致しません") }
+                            return@Button
+                        }
+                        peerPubKeys[candidate.id] = candidate.pubKeyB64
+                        saveStringMap(context, KEY_PEER_PUBKEYS, peerPubKeys)
+                        upsertFriend(
+                            friends = friends,
+                            id = candidate.id,
+                            name = "Friend-${candidate.id.takeLast(4)}",
+                            lastMessage = "QR確認済（相手側も確認待ち）",
+                            verifiedQr = true
+                        )
+                        pendingRequests.removeAll { it.fromId == candidate.id }
+                        cancelNotificationById(context, candidate.id.hashCode())
+                        saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
+                        scope.launch { snackbarHostState.showSnackbar("QRを確認済みにしました（相手側もスキャン待ち）") }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.White)
+                ) { Text("追加") }
+            },
+            dismissButton = {
+                TextButton(onClick = { scannedCandidate = null }) { Text("キャンセル", color = TextMuted) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun CallOverlayDialog(
+    session: CallSessionUi,
+    onAccept: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onHangup: () -> Unit
+) {
+    Dialog(onDismissRequest = {}) {
+        Surface(
+            color = SurfaceDark,
+            shape = RoundedCornerShape(24.dp),
+            border = BorderStroke(1.dp, BorderLight),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                AvatarCircle(name = session.peerName, id = session.peerId, size = 64.dp)
+                Text(session.peerName, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text(
+                    text = when (session.phase) {
+                        CallPhase.OUTGOING -> "発信中..."
+                        CallPhase.INCOMING -> "着信中（履歴は残りません）"
+                        CallPhase.CONNECTED -> "E2EE音声通話中（履歴なし）"
+                        CallPhase.IDLE -> ""
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AccentTeal
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (session.phase == CallPhase.INCOMING) {
+                        IconButton(
+                            onClick = onAccept,
+                            modifier = Modifier.size(56.dp).clip(CircleShape).background(AccentTeal)
+                        ) {
+                            Icon(Icons.Default.Call, contentDescription = "応答", tint = Color.White)
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onToggleMute,
+                            modifier = Modifier.size(52.dp).clip(CircleShape).background(if (session.muted) BubblePeer else DividerLight)
+                        ) {
+                            Icon(
+                                if (session.muted) Icons.Default.MicOff else Icons.Default.Mic,
+                                contentDescription = "ミュート",
+                                tint = Color.White
+                            )
+                        }
+                        IconButton(
+                            onClick = onToggleSpeaker,
+                            modifier = Modifier.size(52.dp).clip(CircleShape).background(if (session.speakerOn) BubblePeer else DividerLight)
+                        ) {
+                            Icon(Icons.Default.VolumeUp, contentDescription = "スピーカー", tint = Color.White)
+                        }
+                    }
+                    IconButton(
+                        onClick = onHangup,
+                        modifier = Modifier.size(56.dp).clip(CircleShape).background(PurgeTitleRed)
+                    ) {
+                        Icon(Icons.Default.CallEnd, contentDescription = "切断", tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PurgedLockoutScreen() {
+    Surface(color = BgDark, modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 28.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SkullOutlineIcon(modifier = Modifier.size(44.dp), color = PurgeTitleRed)
+                Text("封鎖済み", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = PurgeTitleRed)
+                Text(
+                    "すべての鍵とデータを破棄しました。このPRIMAは使用できません。再開するにはアンインストールして再インストールしてください。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = PurgeBodyRed,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SkullOutlineIcon(modifier: Modifier = Modifier, color: Color) {
+    Canvas(modifier = modifier) {
+        val strokeWidth = size.minDimension * 0.085f
+        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val noseStroke = Stroke(width = strokeWidth * 0.7f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val craniumPath = Path().apply {
+            addArc(
+                Rect(size.width * 0.18f, size.height * 0.10f, size.width * 0.82f, size.height * 0.72f),
+                startAngleDegrees = 145f,
+                sweepAngleDegrees = 250f
+            )
+            lineTo(size.width * 0.68f, size.height * 0.88f)
+            lineTo(size.width * 0.32f, size.height * 0.88f)
+            close()
+        }
+        drawPath(path = craniumPath, color = color, style = stroke)
+        drawCircle(color = color, radius = size.minDimension * 0.095f, center = Offset(size.width * 0.36f, size.height * 0.46f), style = stroke)
+        drawCircle(color = color, radius = size.minDimension * 0.095f, center = Offset(size.width * 0.64f, size.height * 0.46f), style = stroke)
+        drawLine(color = color, start = Offset(size.width * 0.42f, size.height * 0.75f), end = Offset(size.width * 0.42f, size.height * 0.88f), strokeWidth = strokeWidth * 0.7f)
+        drawLine(color = color, start = Offset(size.width * 0.58f, size.height * 0.75f), end = Offset(size.width * 0.58f, size.height * 0.88f), strokeWidth = strokeWidth * 0.7f)
+        drawArc(color = color, startAngle = 0f, sweepAngle = 360f, useCenter = false, topLeft = Offset(size.width * 0.44f, size.height * 0.56f), size = Size(size.width * 0.12f, size.height * 0.12f), style = noseStroke)
+    }
+}
+
+@Composable
+private fun TabItem(
+    modifier: Modifier,
+    label: String,
+    selected: Boolean,
+    icon: @Composable (Color) -> Unit,
+    onClick: () -> Unit
+) {
+    val tint = if (selected) AccentTeal else TextMuted
+    Column(
+        modifier = modifier.clickable(onClick = onClick).padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        icon(tint)
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun FriendsTab(
+    friends: List<FriendItem>,
+    pendingRequests: List<PendingRequest>,
+    onApprove: (PendingRequest) -> Unit,
+    onReject: (PendingRequest) -> Unit,
+    onOpenChat: (FriendItem) -> Unit
+) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 14.dp)) {
+        if (pendingRequests.isNotEmpty()) {
+            item {
+                Text(
+                    text = "承認待ちの申請（${pendingRequests.size}件）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AccentTeal,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                )
+            }
+            items(pendingRequests, key = { "req-${it.fromId}" }) { req ->
+                Surface(
+                    color = SurfaceDark,
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        AvatarCircle(name = req.fromName, id = req.fromId)
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(req.fromName, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                            Text(req.fromId, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Button(
+                            onClick = { onApprove(req) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.White)
+                        ) { Text("承認", style = MaterialTheme.typography.labelMedium) }
+                        Spacer(Modifier.width(6.dp))
+                        Button(
+                            onClick = { onReject(req) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = DividerLight, contentColor = TextPrimary)
+                        ) { Text("拒否", style = MaterialTheme.typography.labelMedium) }
+                    }
+                }
+            }
+            item { Spacer(Modifier.height(6.dp)) }
+        }
+        items(friends, key = { it.id }) { friend ->
+            Surface(
+                color = SurfaceDark,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).clip(RoundedCornerShape(20.dp)).clickable { onOpenChat(friend) }
+            ) {
+                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    AvatarCircle(name = friend.name, id = friend.id)
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Text(friend.id, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    }
+                    if (friend.verifiedQr) {
+                        Icon(Icons.Default.Lock, contentDescription = "E2EE確認済", tint = AccentTeal, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TalksTab(friends: List<FriendItem>, onOpenChat: (FriendItem) -> Unit) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 14.dp)) {
+        items(friends, key = { it.id }) { friend ->
+            val isHighlighted = friend.unread > 0
+            Surface(
+                color = if (isHighlighted) Color.Transparent else SurfaceDark,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, if (isHighlighted) AccentTeal else DividerLight.copy(alpha = 0.85f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .then(if (isHighlighted) Modifier.background(CardActiveBrush) else Modifier)
+                    .clickable { onOpenChat(friend) }
+            ) {
+                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    AvatarCircle(name = friend.name, id = friend.id)
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                            Text(friend.lastTime, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = friend.lastMessage,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isHighlighted) TextPrimary.copy(alpha = 0.9f) else TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            if (friend.unread > 0) {
+                                Box(modifier = Modifier.clip(CircleShape).background(Color.White).padding(horizontal = 7.dp, vertical = 2.dp)) {
+                                    Text(friend.unread.toString(), style = MaterialTheme.typography.labelSmall, color = AccentTeal, fontWeight = FontWeight.Bold)
+                                }
+                            } else if (friend.verifiedQr) {
+                                Icon(Icons.Default.Lock, contentDescription = "E2EE", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsTab(
+    selfId: String,
+    verifiedFriendCount: Int,
+    savePhotosEnabled: Boolean,
+    notifPreviewEnabled: Boolean,
+    onToggleSavePhotos: (Boolean) -> Unit,
+    onToggleNotifPreview: (Boolean) -> Unit,
+    onRequestPurge: () -> Unit,
+    onCopyId: () -> Unit,
+    onShowQr: () -> Unit
+) {
+    var copiedNotice by remember { mutableStateOf(false) }
+
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 14.dp)) {
+        item {
+            Surface(
+                color = SurfaceDark,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("自分の端末ID（初回固定・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                    Text(selfId, style = MaterialTheme.typography.bodyMedium, color = AccentTeal)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { onCopyId(); copiedNotice = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = DividerLight, contentColor = TextPrimary)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (copiedNotice) "コピー済み" else "コピー")
+                        }
+                        OutlinedButton(onClick = onShowQr, border = BorderStroke(1.dp, AccentTeal)) {
+                            Icon(Icons.Default.QrCode2, null, tint = AccentTeal, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("QRを表示", color = AccentTeal)
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Surface(
+                color = SurfaceDark,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
+            ) {
+                Column {
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("受信写真を端末に保存", color = TextPrimary, fontWeight = FontWeight.Medium)
+                            Text(if (savePhotosEnabled) "ON（Pictures/PRIMA に保存）" else "OFF（アプリ内表示のみ）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                        }
+                        Switch(checked = savePhotosEnabled, onCheckedChange = onToggleSavePhotos)
+                    }
+                    HorizontalDivider(color = DividerLight.copy(alpha = 0.7f))
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("通知プレビュー（平文秘匿固定）", color = TextPrimary, fontWeight = FontWeight.Medium)
+                            Text(if (notifPreviewEnabled) "固定文言モード（本文・名前は非表示）" else "完全秘匿モード（本文・名前は非表示）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                        }
+                        Switch(checked = notifPreviewEnabled, onCheckedChange = onToggleNotifPreview)
+                    }
+                }
+            }
+        }
+        item {
+            Surface(
+                color = SurfaceDark,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, PurgeTitleRed.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp).clip(RoundedCornerShape(20.dp)).clickable(onClick = onRequestPurge)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("パージ（完全封鎖）", color = PurgeTitleRed, fontWeight = FontWeight.SemiBold)
+                    Text("ID・友達・履歴・通話・鍵・Keystoreを一括破棄し使用不能にします", style = MaterialTheme.typography.bodySmall, color = PurgeBodyRed)
+                }
+            }
+        }
+        item {
+            Surface(
+                color = SurfaceDark,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(4.dp))
+                    Text("リレー通信: $RELAY_BASE_URL（Ephemeral ECDH・Keystore DEK・Blind通知・WebRTC音声）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ChatRoomScreen(
+    friend: FriendItem,
+    messages: List<ChatMessage>,
+    onBack: () -> Unit,
+    onStartCall: () -> Unit,
+    onPickImage: () -> Unit,
+    onDeleteMessage: (String) -> Unit,
+    onSend: (String) -> Unit
+) {
+    var draft by remember { mutableStateOf("") }
+    var showEmojiPicker by remember { mutableStateOf(false) }
+    var menuTargetMsg by remember { mutableStateOf<ChatMessage?>(null) }
+    var confirmDeleteMsg by remember { mutableStateOf<ChatMessage?>(null) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    }
+
+    Scaffold(
+        containerColor = BgDark,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
+                Column {
+                    Row(modifier = Modifier.fillMaxWidth().height(62.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "戻る", tint = TextPrimary) }
+                        AvatarCircle(name = friend.name, id = friend.id)
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(friend.id, style = MaterialTheme.typography.labelSmall, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        IconButton(
+                            onClick = onStartCall,
+                            modifier = Modifier.padding(end = 6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Call,
+                                contentDescription = "音声通話",
+                                tint = if (friend.verifiedQr) AccentTeal else TextMuted,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = DividerLight.copy(alpha = 0.7f), thickness = 1.dp)
+                }
+            }
+        },
+        bottomBar = {
+            Surface(color = SurfaceDark.copy(alpha = 0.96f), modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+                Column {
+                    HorizontalDivider(color = DividerLight.copy(alpha = 0.7f), thickness = 1.dp)
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Surface(
+                            color = BgDark,
+                            shape = RoundedCornerShape(28.dp),
+                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { showEmojiPicker = !showEmojiPicker }, modifier = Modifier.size(40.dp)) {
+                                    Icon(Icons.Outlined.SentimentSatisfied, contentDescription = "絵文字", tint = TextMuted, modifier = Modifier.size(23.dp))
+                                }
+                                OutlinedTextField(
+                                    value = draft,
+                                    onValueChange = { draft = it },
+                                    placeholder = { Text("メッセージを入力...", color = TextMuted) },
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 4,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = Color.Transparent,
+                                        unfocusedBorderColor = Color.Transparent,
+                                        focusedTextColor = TextPrimary,
+                                        unfocusedTextColor = TextPrimary,
+                                        focusedContainerColor = Color.Transparent,
+                                        unfocusedContainerColor = Color.Transparent
+                                    )
+                                )
+                                IconButton(onClick = onPickImage, modifier = Modifier.size(40.dp)) {
+                                    Icon(Icons.Outlined.Image, contentDescription = "写真送信", tint = TextPrimary.copy(alpha = 0.88f), modifier = Modifier.size(22.dp))
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        IconButton(
+                            onClick = {
+                                if (draft.isNotBlank()) {
+                                    onSend(draft)
+                                    draft = ""
+                                    showEmojiPicker = false
+                                }
+                            },
+                            modifier = Modifier.size(46.dp).clip(CircleShape).background(BubblePeer)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "送信",
+                                tint = Color.White,
+                                modifier = Modifier.size(19.dp).graphicsLayer {
+                                    rotationZ = -42f
+                                    translationX = 1.5f
+                                    translationY = -1f
+                                }
+                            )
+                        }
+                    }
+                    if (showEmojiPicker) {
+                        Row(modifier = Modifier.fillMaxWidth().background(SurfaceDark).padding(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            listOf("😀", "😂", "👍", "🙏", "🔥", "❤️", "😢", "OK").forEach { emoji ->
+                                Text(
+                                    text = emoji,
+                                    color = TextPrimary,
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { draft += emoji }.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().padding(innerPadding),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (friend.verifiedQr) {
+                item {
+                    Surface(
+                        color = SurfaceDark,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, DividerLight),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                    ) {
+                        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                            Icon(Icons.Default.Lock, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("このチャットはエンドツーエンドで暗号化されています", style = MaterialTheme.typography.labelMedium, color = TextMuted)
+                        }
+                    }
+                }
+            }
+            items(messages, key = { it.msgId }) { msg ->
+                val bitmap = remember(msg.imageB64) { decodeBitmapBase64(msg.imageB64) }
+                val arrangement = if (msg.isMine) Arrangement.Start else Arrangement.End
+                val bubbleColor = if (msg.isMine) BubbleMine else BubblePeer
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = arrangement) {
+                    Surface(
+                        color = bubbleColor,
+                        shape = RoundedCornerShape(18.dp),
+                        border = if (msg.isMine) BorderStroke(1.dp, BorderLight) else null,
+                        modifier = Modifier
+                            .padding(start = if (msg.isMine) 0.dp else 56.dp, end = if (msg.isMine) 56.dp else 0.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .combinedClickable(onClick = {}, onLongClick = { menuTargetMsg = msg })
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp).clip(RoundedCornerShape(14.dp))
+                                )
+                                Spacer(Modifier.height(6.dp))
+                            }
+                            Text(msg.text, color = Color.White)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                msg.time,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (msg.isMine) TextMuted else Color.White.copy(alpha = 0.78f),
+                                modifier = Modifier.align(Alignment.End)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val targetMenu = menuTargetMsg
+    if (targetMenu != null) {
+        AlertDialog(
+            onDismissRequest = { menuTargetMsg = null },
+            containerColor = SurfaceDark,
+            title = { Text("メッセージ操作", color = TextPrimary) },
+            text = {
+                TextButton(
+                    onClick = {
+                        menuTargetMsg = null
+                        confirmDeleteMsg = targetMenu
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("この端末から消去", color = PurgeBodyRed, fontWeight = FontWeight.SemiBold) }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { menuTargetMsg = null }) { Text("キャンセル", color = TextMuted) } }
+        )
+    }
+
+    val targetConfirm = confirmDeleteMsg
+    if (targetConfirm != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteMsg = null },
+            containerColor = SurfaceDark,
+            title = { Text("本当に削除しますか？", color = TextPrimary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteMsg = null
+                        onDeleteMessage(targetConfirm.msgId)
+                    }
+                ) { Text("削除", color = PurgeBodyRed, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteMsg = null }) { Text("キャンセル", color = TextMuted) } }
+        )
+    }
+}
+
+@Composable
+private fun PrimaShieldLogo(modifier: Modifier = Modifier, tint: Color = Color(0xFF5042F9)) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val shield = Path().apply {
+            moveTo(w * 0.50f, h * 0.08f)
+            lineTo(w * 0.86f, h * 0.23f)
+            lineTo(w * 0.86f, h * 0.52f)
+            cubicTo(w * 0.86f, h * 0.74f, w * 0.71f, h * 0.88f, w * 0.50f, h * 0.95f)
+            cubicTo(w * 0.29f, h * 0.88f, w * 0.14f, h * 0.74f, w * 0.14f, h * 0.52f)
+            lineTo(w * 0.14f, h * 0.23f)
+            close()
+        }
+        drawPath(path = shield, color = tint)
+
+        val lockBodyTop = h * 0.48f
+        val lockBodyHeight = h * 0.28f
+        drawRoundRect(
+            color = BgDark,
+            topLeft = Offset(w * 0.34f, lockBodyTop),
+            size = Size(w * 0.32f, lockBodyHeight),
+            cornerRadius = CornerRadius(w * 0.06f, w * 0.06f)
+        )
+        drawArc(
+            color = BgDark,
+            startAngle = 180f,
+            sweepAngle = 180f,
+            useCenter = false,
+            topLeft = Offset(w * 0.38f, h * 0.31f),
+            size = Size(w * 0.24f, h * 0.26f),
+            style = Stroke(width = w * 0.075f, cap = StrokeCap.Round)
+        )
+        drawCircle(color = tint, radius = w * 0.055f, center = Offset(w * 0.50f, h * 0.60f))
+    }
+}
+
+@Composable
+private fun AvatarCircle(name: String, id: String, size: Dp = 40.dp) {
+    val initial = name.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+    val colorIndex = abs(id.hashCode()) % AvatarBgPalette.size
+    Box(
+        modifier = Modifier.size(size).clip(CircleShape).background(AvatarBgPalette[colorIndex]),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = initial,
+            color = AvatarTextPalette[colorIndex],
+            fontWeight = FontWeight.Bold,
+            style = if (size >= 52.dp) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium
+        )
+    }
+}
