@@ -372,8 +372,8 @@ private fun shredAllDeks(context: Context, ring: MutableMap<String, ByteArray>) 
     saveDekRing(context, ring)
 }
 
-private fun encryptWithDek(dekBytes: ByteArray, plainBytes: ByteArray): Pair<String, String>? =
-    try {
+private fun encryptWithDek(dekBytes: ByteArray, plainBytes: ByteArray): Pair<String, String>? {
+    return try {
         val key = SecretKeySpec(dekBytes, "AES")
         val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -383,6 +383,7 @@ private fun encryptWithDek(dekBytes: ByteArray, plainBytes: ByteArray): Pair<Str
     } catch (_: Exception) {
         null
     }
+}
 
 private fun decryptWithDek(dekBytes: ByteArray?, ivB64: String, ctB64: String): ByteArray? {
     if (dekBytes == null || ivB64.isBlank() || ctB64.isBlank()) return null
@@ -481,8 +482,8 @@ private fun parsePrimaQrPayload(raw: String): ParsedPrimaQr? {
     }
 }
 
-private fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap? =
-    try {
+private fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap? {
+    return try {
         val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, sizePx, sizePx)
         Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.ARGB_8888).apply {
             for (x in 0 until matrix.width) {
@@ -494,6 +495,7 @@ private fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap? =
     } catch (_: Exception) {
         null
     }
+}
 
 private fun ensureNotificationChannel(context: Context) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -558,8 +560,8 @@ private fun showLocalNotification(
         .notify(notifyId, notification)
 }
 
-private fun saveJpegToGallery(context: Context, jpegBytes: ByteArray): Boolean =
-    try {
+private fun saveJpegToGallery(context: Context, jpegBytes: ByteArray): Boolean {
+    return try {
         val fileName = "PRIMA_${System.currentTimeMillis()}.jpg"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
@@ -584,6 +586,7 @@ private fun saveJpegToGallery(context: Context, jpegBytes: ByteArray): Boolean =
     } catch (_: Exception) {
         false
     }
+}
 
 private fun nowTimeString(): String =
     SimpleDateFormat("HH:mm", Locale.JAPAN).format(Date())
@@ -656,18 +659,20 @@ private fun saveStringMap(context: Context, key: String, map: Map<String, String
         .apply()
 }
 
-private fun deriveSharedAesKey(selfPrivate: PrivateKey, peerPubB64: String): SecretKeySpec? =
-    try {
+private fun deriveSharedAesKey(selfPrivate: PrivateKey, peerPubB64: String): SecretKeySpec? {
+    return try {
         val kf = KeyFactory.getInstance("EC")
         val peerPub: PublicKey = kf.generatePublic(X509EncodedKeySpec(Base64.decode(peerPubB64, Base64.NO_WRAP)))
         val ka = KeyAgreement.getInstance("ECDH")
         ka.init(selfPrivate)
         ka.doPhase(peerPub, true)
-        val digest = MessageDigest.getInstance("SHA-256").digest(ka.generateSecret())
+        val secret = ka.generateSecret()
+        val digest = MessageDigest.getInstance("SHA-256").digest(secret)
         SecretKeySpec(digest, "AES")
     } catch (_: Exception) {
         null
     }
+}
 
 private fun encryptBytesForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainBytes: ByteArray): JSONObject? {
     val key = deriveSharedAesKey(selfPrivate, peerPubB64) ?: return null
@@ -704,8 +709,8 @@ private fun encryptForPeer(selfPrivate: PrivateKey, peerPubB64: String, plainTex
 private fun decryptFromPeer(selfPrivate: PrivateKey, peerPubB64: String, ivB64: String, ctB64: String): String? =
     decryptBytesFromPeer(selfPrivate, peerPubB64, ivB64, ctB64)?.toString(Charsets.UTF_8)
 
-private fun compressUriToJpegBytes(context: Context, uri: Uri, maxSide: Int = 900, quality: Int = 70): ByteArray? =
-    try {
+private fun compressUriToJpegBytes(context: Context, uri: Uri, maxSide: Int = 900, quality: Int = 70): ByteArray? {
+    return try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         val w = bounds.outWidth
@@ -737,6 +742,7 @@ private fun compressUriToJpegBytes(context: Context, uri: Uri, maxSide: Int = 90
     } catch (_: Exception) {
         null
     }
+}
 
 private fun decodeBitmapBase64(b64: String?): Bitmap? {
     if (b64.isNullOrBlank()) return null
@@ -1111,10 +1117,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun extractIncomingQrText(intent: Intent?): String? = when (intent?.action) {
-        Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.ifBlank { null }
-        Intent.ACTION_VIEW -> intent.dataString?.trim()?.ifBlank { null }
-        else -> null
+    private fun extractIncomingQrText(intent: Intent?): String? {
+        return when (intent?.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.ifBlank { null }
+            Intent.ACTION_VIEW -> intent.dataString?.trim()?.ifBlank { null }
+            else -> null
+        }
     }
 }
 
