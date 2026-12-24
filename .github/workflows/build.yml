@@ -23,7 +23,12 @@ jobs:
           gradle-version: "8.11.1"
 
       - name: Assemble Debug APK
-        run: gradle assembleDebug --no-daemon
+        run: |
+          if [ -x ./gradlew ]; then
+            ./gradlew assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
