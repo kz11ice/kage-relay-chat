@@ -51,4 +51,7 @@ dependencies {
 
     // QRコード表示のみ（GMS・CameraX不要）
     implementation "com.google.zxing:core:3.5.3"
+
+    // E2EE音声通話用（WebRTC）
+    implementation "io.getstream:stream-webrtc-android:1.3.4"
 }
