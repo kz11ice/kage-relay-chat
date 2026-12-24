@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
@@ -62,13 +63,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.SentimentSatisfied
 import androidx.compose.material3.AlertDialog
@@ -92,6 +98,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -128,6 +135,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import io.getstream.webrtc.android.AudioDeviceModule
+import io.getstream.webrtc.android.PeerConnectionFactory
+import io.getstream.webrtc.android.audio.JavaAudioDeviceModule
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -135,6 +145,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.CandidatePairChangeEvent
+import org.webrtc.DataChannel
+import org.webrtc.IceCandidate
+import org.webrtc.IceConnectionState
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnection.IceServer
+import org.webrtc.PeerConnection.RTCConfiguration
+import org.webrtc.PeerConnection.SdpSemantics
+import org.webrtc.RtpReceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -223,6 +248,22 @@ private enum class MainTab(val label: String) {
     SETTINGS("設定")
 }
 
+private enum class CallPhase {
+    IDLE,
+    OUTGOING,
+    INCOMING,
+    CONNECTED
+}
+
+private data class CallSessionUi(
+    val callId: String,
+    val peerId: String,
+    val peerName: String,
+    val phase: CallPhase,
+    val muted: Boolean = false,
+    val speakerOn: Boolean = false
+)
+
 private data class FriendItem(
     val id: String,
     val name: String,
@@ -277,8 +318,252 @@ private const val KEY_PURGED_LOCKOUT = "purged_lockout_v1"
 
 private val sendExecutor = Executors.newSingleThreadExecutor()
 private val pollExecutor = Executors.newSingleThreadExecutor()
+private val rtcExecutor = Executors.newSingleThreadExecutor()
 private val pollGeneration = AtomicLong(0L)
 private val pollInFlight = AtomicBoolean(false)
+
+// オンメモリ通話マネージャ（ディスク永続化なし・パージ時に即破棄）
+private object EphemeralCallEngine {
+    private val lock = Any()
+    private var factory: PeerConnectionFactory? = null
+    private var audioDeviceModule: AudioDeviceModule? = null
+    private var peerConnection: PeerConnection? = null
+    private var localAudioSource: AudioSource? = null
+    private var localAudioTrack: AudioTrack? = null
+    private val pendingRemoteIce = mutableListOf<IceCandidate>()
+    private var remoteDescriptionSet = false
+    private var currentCallId: String = ""
+    private var currentPeerId: String = ""
+
+    fun ensureFactory(context: Context): PeerConnectionFactory? = synchronized(lock) {
+        if (factory != null) return factory
+        return try {
+            val adm = JavaAudioDeviceModule.builder(context.applicationContext)
+                .setUseHardwareAcousticEchoCanceler(true)
+                .setUseHardwareNoiseSuppressor(true)
+                .createAudioDeviceModule()
+            val initOpts = PeerConnectionFactory.InitializationOptions
+                .builder(context.applicationContext)
+                .createInitializationOptions()
+            PeerConnectionFactory.initialize(initOpts)
+            val options = PeerConnectionFactory.Options()
+            val f = PeerConnectionFactory.builder()
+                .setOptions(options)
+                .setAudioDeviceModule(adm)
+                .createPeerConnectionFactory()
+            audioDeviceModule = adm
+            factory = f
+            f
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun startSession(
+        context: Context,
+        callId: String,
+        peerId: String,
+        onIceCandidate: (IceCandidate) -> Unit,
+        onConnected: () -> Unit,
+        onRemoteHangup: () -> Unit
+    ): Boolean = synchronized(lock) {
+        closeSessionInternal(context)
+        val f = ensureFactory(context) ?: return false
+        return try {
+            val iceServers = listOf(
+                IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
+            )
+            val config = RTCConfiguration(iceServers).apply {
+                sdpSemantics = SdpSemantics.UNIFIED_PLAN
+            }
+            val observer = object : PeerConnection.Observer {
+                override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+                override fun onIceConnectionChange(state: IceConnectionState?) {
+                    if (state == IceConnectionState.CONNECTED) {
+                        onConnected()
+                    } else if (state == IceConnectionState.FAILED || state == IceConnectionState.CLOSED) {
+                        onRemoteHangup()
+                    }
+                }
+                override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
+                override fun onIceCandidate(candidate: IceCandidate?) {
+                    if (candidate != null) onIceCandidate(candidate)
+                }
+                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+                override fun onAddStream(stream: MediaStream?) {}
+                override fun onRemoveStream(stream: MediaStream?) {}
+                override fun onDataChannel(dc: DataChannel?) {}
+                override fun onRenegotiationNeeded() {}
+                override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {}
+                override fun onCandidatePairChange(event: CandidatePairChangeEvent?) {}
+            }
+            val pc = f.createPeerConnection(config, observer) ?: return false
+            val audioConstraints = MediaConstraints()
+            val src = f.createAudioSource(audioConstraints)
+            val track = f.createAudioTrack("prima_audio_${UUID.randomUUID()}", src).apply {
+                setEnabled(true)
+            }
+            pc.addTrack(track, listOf("prima_stream"))
+
+            peerConnection = pc
+            localAudioSource = src
+            localAudioTrack = track
+            pendingRemoteIce.clear()
+            remoteDescriptionSet = false
+            currentCallId = callId
+            currentPeerId = peerId
+            configureAudioMode(context, speakerOn = false, active = true)
+            true
+        } catch (_: Exception) {
+            closeSessionInternal(context)
+            false
+        }
+    }
+
+    fun activeCallId(): String = synchronized(lock) { currentCallId }
+    fun activePeerId(): String = synchronized(lock) { currentPeerId }
+
+    fun createOffer(onReady: (SessionDescription) -> Unit) = synchronized(lock) {
+        val pc = peerConnection ?: return
+        pc.createOffer(object : SdpObserver {
+            override fun onCreateSuccess(desc: SessionDescription?) {
+                if (desc == null) return
+                pc.setLocalDescription(object : SdpObserver {
+                    override fun onCreateSuccess(p0: SessionDescription?) {}
+                    override fun onSetSuccess() { onReady(desc) }
+                    override fun onCreateFailure(p0: String?) {}
+                    override fun onSetFailure(p0: String?) {}
+                }, desc)
+            }
+            override fun onSetSuccess() {}
+            override fun onCreateFailure(p0: String?) {}
+            override fun onSetFailure(p0: String?) {}
+        }, MediaConstraints())
+    }
+
+    fun acceptOfferAndCreateAnswer(remoteSdp: String, onReady: (SessionDescription) -> Unit) = synchronized(lock) {
+        val pc = peerConnection ?: return
+        val desc = SessionDescription(SessionDescription.Type.OFFER, remoteSdp)
+        pc.setRemoteDescription(object : SdpObserver {
+            override fun onCreateSuccess(p0: SessionDescription?) {}
+            override fun onSetSuccess() {
+                remoteDescriptionSet = true
+                flushPendingIceLocked(pc)
+                pc.createAnswer(object : SdpObserver {
+                    override fun onCreateSuccess(answer: SessionDescription?) {
+                        if (answer == null) return
+                        pc.setLocalDescription(object : SdpObserver {
+                            override fun onCreateSuccess(p0: SessionDescription?) {}
+                            override fun onSetSuccess() { onReady(answer) }
+                            override fun onCreateFailure(p0: String?) {}
+                            override fun onSetFailure(p0: String?) {}
+                        }, answer)
+                    }
+                    override fun onSetSuccess() {}
+                    override fun onCreateFailure(p0: String?) {}
+                    override fun onSetFailure(p0: String?) {}
+                }, MediaConstraints())
+            }
+            override fun onCreateFailure(p0: String?) {}
+            override fun onSetFailure(p0: String?) {}
+        }, desc)
+    }
+
+    fun setRemoteAnswer(remoteSdp: String) = synchronized(lock) {
+        val pc = peerConnection ?: return
+        val desc = SessionDescription(SessionDescription.Type.ANSWER, remoteSdp)
+        pc.setRemoteDescription(object : SdpObserver {
+            override fun onCreateSuccess(p0: SessionDescription?) {}
+            override fun onSetSuccess() {
+                remoteDescriptionSet = true
+                flushPendingIceLocked(pc)
+            }
+            override fun onCreateFailure(p0: String?) {}
+            override fun onSetFailure(p0: String?) {}
+        }, desc)
+    }
+
+    fun addRemoteIce(candidate: IceCandidate) = synchronized(lock) {
+        val pc = peerConnection
+        if (pc != null && remoteDescriptionSet) {
+            pc.addIceCandidate(candidate)
+        } else {
+            pendingRemoteIce.add(candidate)
+        }
+    }
+
+    private fun flushPendingIceLocked(pc: PeerConnection) {
+        pendingRemoteIce.forEach { pc.addIceCandidate(it) }
+        pendingRemoteIce.clear()
+    }
+
+    fun setMuted(muted: Boolean) = synchronized(lock) {
+        localAudioTrack?.setEnabled(!muted)
+    }
+
+    fun setSpeakerOn(context: Context, speakerOn: Boolean) = synchronized(lock) {
+        configureAudioMode(context, speakerOn = speakerOn, active = peerConnection != null)
+    }
+
+    private fun configureAudioMode(context: Context, speakerOn: Boolean, active: Boolean) {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (active) {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice()
+                    if (speakerOn) {
+                        val speaker = am.availableCommunicationDevices.firstOrNull {
+                            it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        }
+                        if (speaker != null) am.setCommunicationDevice(speaker)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = speakerOn
+                }
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                }
+                am.mode = AudioManager.MODE_NORMAL
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun closeSession(context: Context) = synchronized(lock) {
+        closeSessionInternal(context)
+    }
+
+    private fun closeSessionInternal(context: Context) {
+        try { localAudioTrack?.setEnabled(false) } catch (_: Exception) {}
+        try { localAudioTrack?.dispose() } catch (_: Exception) {}
+        try { localAudioSource?.dispose() } catch (_: Exception) {}
+        try { peerConnection?.close() } catch (_: Exception) {}
+        try { peerConnection?.dispose() } catch (_: Exception) {}
+        localAudioTrack = null
+        localAudioSource = null
+        peerConnection = null
+        pendingRemoteIce.clear()
+        remoteDescriptionSet = false
+        currentCallId = ""
+        currentPeerId = ""
+        configureAudioMode(context, speakerOn = false, active = false)
+    }
+
+    fun purgeAll(context: Context) = synchronized(lock) {
+        closeSessionInternal(context)
+        try { audioDeviceModule?.release() } catch (_: Exception) {}
+        try { factory?.dispose() } catch (_: Exception) {}
+        audioDeviceModule = null
+        factory = null
+    }
+}
 
 private sealed interface PollResult {
     data class Success(val bodies: List<String>) : PollResult
@@ -405,7 +690,6 @@ private fun loadDekRing(context: Context): MutableMap<String, ByteArray> {
             }
         }
     }
-    // 旧平文保存からの移行（読み込み後に削除）
     val legacyRaw = prefs.getString(KEY_DEK_RING, null) ?: return mutableMapOf()
     val migrated = parseDekRingJson(legacyRaw)
     if (migrated.isNotEmpty()) {
@@ -767,7 +1051,6 @@ private fun deriveEcdhAesKey(
     }
 }
 
-// 1通ごとのエフェメラル鍵（ephPub）で暗号化＋AADで文脈固定
 private fun encryptEphemeralForPeer(
     peerPubB64: String,
     plainBytes: ByteArray,
@@ -813,7 +1096,6 @@ private fun decryptEphemeralFromPeer(
     }
 }
 
-// 旧フォーマット（静的ECDH）の復号フォールバック
 private fun decryptLegacyStaticFromPeer(
     selfPrivate: PrivateKey,
     peerPubB64: String,
@@ -1198,6 +1480,7 @@ private fun executePurgeLockout(
     seenMsgQueue: ArrayDeque<String>,
     seenMsgSet: MutableSet<String>
 ) {
+    EphemeralCallEngine.purgeAll(context)
     pollGeneration.incrementAndGet()
     shredAllDeks(context, dekRing)
     deleteKeystoreWrapKey()
@@ -1240,6 +1523,11 @@ class MainActivity : ComponentActivity() {
         if (!isPurgedLocked(this)) {
             incomingQrText = extractIncomingQrText(intent)
         }
+    }
+
+    override fun onDestroy() {
+        EphemeralCallEngine.closeSession(this)
+        super.onDestroy()
     }
 
     private fun extractIncomingQrText(intent: Intent?): String? {
@@ -1304,6 +1592,10 @@ private fun PrimaApp(
     var showPurgeStep1Dialog by remember { mutableStateOf(false) }
     var showPurgeStep2Dialog by remember { mutableStateOf(false) }
 
+    // オンメモリ通話状態（履歴・ログは保存しない）
+    var callUi by remember { mutableStateOf<CallSessionUi?>(null) }
+    var pendingCallFriend by remember { mutableStateOf<FriendItem?>(null) }
+
     val friends = remember {
         mutableStateListOf<FriendItem>().apply {
             if (loaded != null && loaded.friends.isNotEmpty()) addAll(loaded.friends)
@@ -1318,6 +1610,167 @@ private fun PrimaApp(
         mutableMapOf<String, MutableList<ChatMessage>>().apply {
             loaded?.messagesByFriend?.forEach { (k, v) -> put(k, v.toMutableList()) }
         }
+    }
+
+    fun sendEncryptedCallSignal(toId: String, callId: String, signalType: String, payloadJson: JSONObject) {
+        val peerPub = peerPubKeys[toId] ?: return
+        val msgId = newMsgId()
+        val aad = "$myInviteCode|$toId|$msgId|$signalType"
+        val enc = encryptEphemeralForPeer(peerPub, payloadJson.toString().toByteArray(Charsets.UTF_8), aad) ?: return
+        sendRelayPacket(
+            context,
+            toId,
+            JSONObject().apply {
+                put("type", signalType)
+                put("fromId", myInviteCode)
+                put("msgId", msgId)
+                put("callId", callId)
+                put("ephPub", enc.optString("ephPub", ""))
+                put("iv", enc.optString("iv", ""))
+                put("ct", enc.optString("ct", ""))
+            }
+        )
+    }
+
+    fun hangupCall(notifyPeer: Boolean) {
+        val active = callUi
+        callUi = null
+        EphemeralCallEngine.closeSession(context)
+        if (notifyPeer && active != null) {
+            sendEncryptedCallSignal(
+                toId = active.peerId,
+                callId = active.callId,
+                signalType = "call_hangup",
+                payloadJson = JSONObject().put("callId", active.callId)
+            )
+        }
+    }
+
+    fun startOutgoingCallInternal(friend: FriendItem) {
+        val callId = UUID.randomUUID().toString()
+        val ok = EphemeralCallEngine.startSession(
+            context = context,
+            callId = callId,
+            peerId = friend.id,
+            onIceCandidate = { cand ->
+                val iceJson = JSONObject().apply {
+                    put("callId", callId)
+                    put("sdpMid", cand.sdpMid)
+                    put("sdpMLineIndex", cand.sdpMLineIndex)
+                    put("candidate", cand.sdp)
+                }
+                sendEncryptedCallSignal(friend.id, callId, "call_ice", iceJson)
+            },
+            onConnected = {
+                scope.launch {
+                    callUi = callUi?.takeIf { it.callId == callId }?.copy(phase = CallPhase.CONNECTED)
+                }
+            },
+            onRemoteHangup = {
+                scope.launch {
+                    if (callUi?.callId == callId) {
+                        callUi = null
+                        EphemeralCallEngine.closeSession(context)
+                        snackbarHostState.showSnackbar("通話が終了しました")
+                    }
+                }
+            }
+        )
+        if (!ok) {
+            scope.launch { snackbarHostState.showSnackbar("通話の初期化に失敗しました") }
+            return
+        }
+        callUi = CallSessionUi(
+            callId = callId,
+            peerId = friend.id,
+            peerName = friend.name,
+            phase = CallPhase.OUTGOING
+        )
+        EphemeralCallEngine.createOffer { desc ->
+            val offerJson = JSONObject().apply {
+                put("callId", callId)
+                put("sdp", desc.description)
+            }
+            sendEncryptedCallSignal(friend.id, callId, "call_offer", offerJson)
+        }
+    }
+
+    fun acceptIncomingCallInternal(session: CallSessionUi, remoteSdp: String) {
+        val ok = EphemeralCallEngine.startSession(
+            context = context,
+            callId = session.callId,
+            peerId = session.peerId,
+            onIceCandidate = { cand ->
+                val iceJson = JSONObject().apply {
+                    put("callId", session.callId)
+                    put("sdpMid", cand.sdpMid)
+                    put("sdpMLineIndex", cand.sdpMLineIndex)
+                    put("candidate", cand.sdp)
+                }
+                sendEncryptedCallSignal(session.peerId, session.callId, "call_ice", iceJson)
+            },
+            onConnected = {
+                scope.launch {
+                    callUi = callUi?.takeIf { it.callId == session.callId }?.copy(phase = CallPhase.CONNECTED)
+                }
+            },
+            onRemoteHangup = {
+                scope.launch {
+                    if (callUi?.callId == session.callId) {
+                        callUi = null
+                        EphemeralCallEngine.closeSession(context)
+                        snackbarHostState.showSnackbar("通話が終了しました")
+                    }
+                }
+            }
+        )
+        if (!ok) {
+            hangupCall(notifyPeer = true)
+            return
+        }
+        callUi = session.copy(phase = CallPhase.CONNECTED)
+        EphemeralCallEngine.acceptOfferAndCreateAnswer(remoteSdp) { answer ->
+            val ansJson = JSONObject().apply {
+                put("callId", session.callId)
+                put("sdp", answer.description)
+            }
+            sendEncryptedCallSignal(session.peerId, session.callId, "call_answer", ansJson)
+        }
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val target = pendingCallFriend
+        pendingCallFriend = null
+        if (granted && target != null) {
+            startOutgoingCallInternal(target)
+        } else if (!granted) {
+            scope.launch { snackbarHostState.showSnackbar("マイク権限が必要です") }
+        }
+    }
+
+    var pendingIncomingOffer by remember { mutableStateOf<Pair<CallSessionUi, String>?>(null) }
+    val acceptMicPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val incoming = pendingIncomingOffer
+        pendingIncomingOffer = null
+        if (granted && incoming != null) {
+            acceptIncomingCallInternal(incoming.first, incoming.second)
+        } else if (incoming != null) {
+            sendEncryptedCallSignal(
+                toId = incoming.first.peerId,
+                callId = incoming.first.callId,
+                signalType = "call_hangup",
+                payloadJson = JSONObject().put("callId", incoming.first.callId)
+            )
+            callUi = null
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { EphemeralCallEngine.closeSession(context) }
     }
 
     LaunchedEffect(activeChatFriendId, friends.size, pendingRequests.size, messagesVersion, lifecycleOwner) {
@@ -1508,6 +1961,62 @@ private fun PrimaApp(
                                         upsertFriend(friends, fromId, fromName, "E2EE鍵交換完了・相互追加済み", verifiedQr = false)
                                         changed = true
                                     }
+                                    "call_offer", "call_answer", "call_ice", "call_hangup" -> {
+                                        val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
+                                        if (!senderFriend.verifiedQr) return@forEach
+                                        val ephPub = json.optString("ephPub", "")
+                                        val aad = "$fromId|$myInviteCode|$msgId|$type"
+                                        val decBytes = decryptEphemeralFromPeer(
+                                            privKey,
+                                            ephPub,
+                                            json.optString("iv", ""),
+                                            json.optString("ct", ""),
+                                            aad
+                                        ) ?: return@forEach
+                                        val sigJson = try { JSONObject(decBytes.toString(Charsets.UTF_8)) } catch (_: Exception) { null } ?: return@forEach
+                                        val callId = sigJson.optString("callId", "")
+                                        when (type) {
+                                            "call_offer" -> {
+                                                val sdp = sigJson.optString("sdp", "")
+                                                if (callId.isNotBlank() && sdp.isNotBlank() && callUi == null) {
+                                                    val session = CallSessionUi(
+                                                        callId = callId,
+                                                        peerId = fromId,
+                                                        peerName = senderFriend.name,
+                                                        phase = CallPhase.INCOMING
+                                                    )
+                                                    callUi = session
+                                                    pendingIncomingOffer = session to sdp
+                                                    showBlindNotification(context, fromId.hashCode())
+                                                }
+                                            }
+                                            "call_answer" -> {
+                                                val sdp = sigJson.optString("sdp", "")
+                                                if (callUi?.callId == callId && sdp.isNotBlank()) {
+                                                    EphemeralCallEngine.setRemoteAnswer(sdp)
+                                                    callUi = callUi?.copy(phase = CallPhase.CONNECTED)
+                                                }
+                                            }
+                                            "call_ice" -> {
+                                                val candStr = sigJson.optString("candidate", "")
+                                                if (candStr.isNotBlank()) {
+                                                    val cand = IceCandidate(
+                                                        sigJson.optString("sdpMid", "0"),
+                                                        sigJson.optInt("sdpMLineIndex", 0),
+                                                        candStr
+                                                    )
+                                                    EphemeralCallEngine.addRemoteIce(cand)
+                                                }
+                                            }
+                                            "call_hangup" -> {
+                                                if (callUi?.callId == callId || callId.isBlank()) {
+                                                    callUi = null
+                                                    pendingIncomingOffer = null
+                                                    EphemeralCallEngine.closeSession(context)
+                                                }
+                                            }
+                                        }
+                                    }
                                     "img_e2ee" -> {
                                         val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
                                         if (!senderFriend.verifiedQr) return@forEach
@@ -1574,6 +2083,24 @@ private fun PrimaApp(
 
     val activeFriend = friends.firstOrNull { it.id == activeChatFriendId }
 
+    fun requestStartCall(friend: FriendItem) {
+        if (!friend.verifiedQr) {
+            scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に発信できます") }
+            return
+        }
+        if (callUi != null) {
+            scope.launch { snackbarHostState.showSnackbar("すでに通話中です") }
+            return
+        }
+        val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            startOutgoingCallInternal(friend)
+        } else {
+            pendingCallFriend = friend
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     if (activeFriend != null) {
         val closeChat = {
             cancelNotificationById(context, activeFriend.id.hashCode())
@@ -1618,6 +2145,7 @@ private fun PrimaApp(
             friend = activeFriend,
             messages = threadSnapshot,
             onBack = closeChat,
+            onStartCall = { requestStartCall(activeFriend) },
             onPickImage = {
                 photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
@@ -1789,6 +2317,40 @@ private fun PrimaApp(
         }
     }
 
+    // オンメモリ通話オーバーレイ（履歴・ログは保存しない）
+    val currentCall = callUi
+    if (currentCall != null) {
+        CallOverlayDialog(
+            session = currentCall,
+            onAccept = {
+                val incoming = pendingIncomingOffer
+                if (incoming != null && incoming.first.callId == currentCall.callId) {
+                    val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        pendingIncomingOffer = null
+                        acceptIncomingCallInternal(incoming.first, incoming.second)
+                    } else {
+                        acceptMicPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            },
+            onToggleMute = {
+                val next = !currentCall.muted
+                EphemeralCallEngine.setMuted(next)
+                callUi = currentCall.copy(muted = next)
+            },
+            onToggleSpeaker = {
+                val next = !currentCall.speakerOn
+                EphemeralCallEngine.setSpeakerOn(context, next)
+                callUi = currentCall.copy(speakerOn = next)
+            },
+            onHangup = {
+                pendingIncomingOffer = null
+                hangupCall(notifyPeer = true)
+            }
+        )
+    }
+
     if (showDeleteAllHistoryDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteAllHistoryDialog = false },
@@ -1821,7 +2383,7 @@ private fun PrimaApp(
             title = { Text("パージを起動します", color = PurgeTitleRed, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "このID・友達リスト・履歴・すべての鍵を完全に破棄します。このPRIMAは二度と使用できなくなります。",
+                    "このID・友達リスト・履歴・通話状態・すべての鍵を完全に破棄します。このPRIMAは二度と使用できなくなります。",
                     color = PurgeBodyRed
                 )
             },
@@ -1849,6 +2411,8 @@ private fun PrimaApp(
                 Button(
                     onClick = {
                         showPurgeStep2Dialog = false
+                        callUi = null
+                        pendingIncomingOffer = null
                         executePurgeLockout(context, dekRing, peerPubKeys, seenMsgQueue, seenMsgSet)
                         friends.clear()
                         pendingRequests.clear()
@@ -1920,667 +2484,4 @@ private fun PrimaApp(
                             code.isEmpty() -> statusMsg = "PRIMA:1:... または ID を貼り付けてください"
                             code == myInviteCode -> statusMsg = "自分のIDは追加できません"
                             !isValidRelayId(code) -> statusMsg = "形式が正しくありません（PRIMA:1:... または KR-...）"
-                            friends.any { it.id == code } -> statusMsg = "すでに登録済みです（上書きしません）"
-                            else -> {
-                                val display = "Friend-${code.takeLast(4)}"
-                                upsertFriend(friends, code, display, "申請中（相手の承認待ち）", verifiedQr = false)
-                                saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
-                                sendRelayPacket(
-                                    context,
-                                    code,
-                                    JSONObject().apply {
-                                        put("type", "friend_request")
-                                        put("fromId", myInviteCode)
-                                        put("msgId", newMsgId())
-                                        put("fromName", "Friend-${myInviteCode.takeLast(4)}")
-                                        put("pubKey", myPublicKeyB64)
-                                    }
-                                )
-                                showAddSheet = false
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.White)
-                ) { Text("検証して追加") }
-                Spacer(Modifier.height(12.dp))
-            }
-        }
-    }
-
-    if (showQrDialog) {
-        val qrBitmap = remember(myQrPayload) { generateQrBitmap(myQrPayload, 640) }
-        Dialog(onDismissRequest = { showQrDialog = false }) {
-            Surface(color = SurfaceDark, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text("自分のQRコード", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                    Text("相手の純正カメラで読み取り → コピーしてPRIMAに貼付", style = MaterialTheme.typography.bodySmall, color = TextMuted)
-                    if (qrBitmap != null) {
-                        Box(modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Color.White).padding(14.dp)) {
-                            Image(bitmap = qrBitmap.asImageBitmap(), contentDescription = "自分のQRコード", modifier = Modifier.size(260.dp))
-                        }
-                    }
-                    Text(myInviteCode, style = MaterialTheme.typography.labelMedium, color = AccentTeal)
-                    Button(onClick = { showQrDialog = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.White)) {
-                        Text("閉じる")
-                    }
-                }
-            }
-        }
-    }
-
-    val candidate = scannedCandidate
-    if (candidate != null) {
-        val safetyNumber = remember(myInviteCode, myPublicKeyB64, candidate.id, candidate.pubKeyB64) {
-            computeSafetyNumber(myInviteCode, myPublicKeyB64, candidate.id, candidate.pubKeyB64)
-        }
-        AlertDialog(
-            onDismissRequest = { scannedCandidate = null },
-            containerColor = SurfaceDark,
-            title = { Text("QR検証済みで追加しますか？", color = TextPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("ID: ${candidate.id}", color = AccentTeal, style = MaterialTheme.typography.bodyMedium)
-                    Text("安全番号: $safetyNumber", color = TextPrimary, style = MaterialTheme.typography.labelLarge)
-                    Text("相手側もあなたのQRを読むと相互通信が解禁されます。", color = TextMuted, style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val existingPub = peerPubKeys[candidate.id]
-                        scannedCandidate = null
-                        if (!existingPub.isNullOrBlank() && existingPub != candidate.pubKeyB64) {
-                            scope.launch { snackbarHostState.showSnackbar("登録済みの公開鍵と一致しません") }
-                            return@Button
-                        }
-                        peerPubKeys[candidate.id] = candidate.pubKeyB64
-                        saveStringMap(context, KEY_PEER_PUBKEYS, peerPubKeys)
-                        upsertFriend(
-                            friends = friends,
-                            id = candidate.id,
-                            name = "Friend-${candidate.id.takeLast(4)}",
-                            lastMessage = "QR確認済（相手側も確認待ち）",
-                            verifiedQr = true
-                        )
-                        pendingRequests.removeAll { it.fromId == candidate.id }
-                        cancelNotificationById(context, candidate.id.hashCode())
-                        saveStateDekEncrypted(context, dekRing, friends, messagesByFriend, pendingRequests)
-                        scope.launch { snackbarHostState.showSnackbar("QRを確認済みにしました（相手側もスキャン待ち）") }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.White)
-                ) { Text("追加") }
-            },
-            dismissButton = {
-                TextButton(onClick = { scannedCandidate = null }) { Text("キャンセル", color = TextMuted) }
-            }
-        )
-    }
-}
-
-@Composable
-private fun PurgedLockoutScreen() {
-    Surface(color = BgDark, modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 28.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SkullOutlineIcon(modifier = Modifier.size(44.dp), color = PurgeTitleRed)
-                Text("封鎖済み", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = PurgeTitleRed)
-                Text(
-                    "すべての鍵とデータを破棄しました。このPRIMAは使用できません。再開するにはアンインストールして再インストールしてください。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = PurgeBodyRed,
-                    textAlign = TextAlign.Center
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SkullOutlineIcon(modifier: Modifier = Modifier, color: Color) {
-    Canvas(modifier = modifier) {
-        val strokeWidth = size.minDimension * 0.085f
-        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val noseStroke = Stroke(width = strokeWidth * 0.7f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val craniumPath = Path().apply {
-            addArc(
-                Rect(size.width * 0.18f, size.height * 0.10f, size.width * 0.82f, size.height * 0.72f),
-                startAngleDegrees = 145f,
-                sweepAngleDegrees = 250f
-            )
-            lineTo(size.width * 0.68f, size.height * 0.88f)
-            lineTo(size.width * 0.32f, size.height * 0.88f)
-            close()
-        }
-        drawPath(path = craniumPath, color = color, style = stroke)
-        drawCircle(color = color, radius = size.minDimension * 0.095f, center = Offset(size.width * 0.36f, size.height * 0.46f), style = stroke)
-        drawCircle(color = color, radius = size.minDimension * 0.095f, center = Offset(size.width * 0.64f, size.height * 0.46f), style = stroke)
-        drawLine(color = color, start = Offset(size.width * 0.42f, size.height * 0.75f), end = Offset(size.width * 0.42f, size.height * 0.88f), strokeWidth = strokeWidth * 0.7f)
-        drawLine(color = color, start = Offset(size.width * 0.58f, size.height * 0.75f), end = Offset(size.width * 0.58f, size.height * 0.88f), strokeWidth = strokeWidth * 0.7f)
-        drawArc(color = color, startAngle = 0f, sweepAngle = 360f, useCenter = false, topLeft = Offset(size.width * 0.44f, size.height * 0.56f), size = Size(size.width * 0.12f, size.height * 0.12f), style = noseStroke)
-    }
-}
-
-@Composable
-private fun TabItem(
-    modifier: Modifier,
-    label: String,
-    selected: Boolean,
-    icon: @Composable (Color) -> Unit,
-    onClick: () -> Unit
-) {
-    val tint = if (selected) AccentTeal else TextMuted
-    Column(
-        modifier = modifier.clickable(onClick = onClick).padding(vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        icon(tint)
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = tint,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun FriendsTab(
-    friends: List<FriendItem>,
-    pendingRequests: List<PendingRequest>,
-    onApprove: (PendingRequest) -> Unit,
-    onReject: (PendingRequest) -> Unit,
-    onOpenChat: (FriendItem) -> Unit
-) {
-    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 14.dp)) {
-        if (pendingRequests.isNotEmpty()) {
-            item {
-                Text(
-                    text = "承認待ちの申請（${pendingRequests.size}件）",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = AccentTeal,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
-                )
-            }
-            items(pendingRequests, key = { "req-${it.fromId}" }) { req ->
-                Surface(
-                    color = SurfaceDark,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.5f)),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-                ) {
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        AvatarCircle(name = req.fromName, id = req.fromId)
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(req.fromName, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                            Text(req.fromId, style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        Button(
-                            onClick = { onApprove(req) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.White)
-                        ) { Text("承認", style = MaterialTheme.typography.labelMedium) }
-                        Spacer(Modifier.width(6.dp))
-                        Button(
-                            onClick = { onReject(req) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = DividerLight, contentColor = TextPrimary)
-                        ) { Text("拒否", style = MaterialTheme.typography.labelMedium) }
-                    }
-                }
-            }
-            item { Spacer(Modifier.height(6.dp)) }
-        }
-        items(friends, key = { it.id }) { friend ->
-            Surface(
-                color = SurfaceDark,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).clip(RoundedCornerShape(20.dp)).clickable { onOpenChat(friend) }
-            ) {
-                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    AvatarCircle(name = friend.name, id = friend.id)
-                    Spacer(Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                        Text(friend.id, style = MaterialTheme.typography.bodySmall, color = TextMuted)
-                    }
-                    if (friend.verifiedQr) {
-                        Icon(Icons.Default.Lock, contentDescription = "E2EE確認済", tint = AccentTeal, modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TalksTab(friends: List<FriendItem>, onOpenChat: (FriendItem) -> Unit) {
-    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 14.dp)) {
-        items(friends, key = { it.id }) { friend ->
-            val isHighlighted = friend.unread > 0
-            Surface(
-                color = if (isHighlighted) Color.Transparent else SurfaceDark,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, if (isHighlighted) AccentTeal else DividerLight.copy(alpha = 0.85f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .then(if (isHighlighted) Modifier.background(CardActiveBrush) else Modifier)
-                    .clickable { onOpenChat(friend) }
-            ) {
-                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    AvatarCircle(name = friend.name, id = friend.id)
-                    Spacer(Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                            Text(friend.lastTime, style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = friend.lastMessage,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (isHighlighted) TextPrimary.copy(alpha = 0.9f) else TextMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            if (friend.unread > 0) {
-                                Box(modifier = Modifier.clip(CircleShape).background(Color.White).padding(horizontal = 7.dp, vertical = 2.dp)) {
-                                    Text(friend.unread.toString(), style = MaterialTheme.typography.labelSmall, color = AccentTeal, fontWeight = FontWeight.Bold)
-                                }
-                            } else if (friend.verifiedQr) {
-                                Icon(Icons.Default.Lock, contentDescription = "E2EE", tint = TextMuted, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SettingsTab(
-    selfId: String,
-    verifiedFriendCount: Int,
-    savePhotosEnabled: Boolean,
-    notifPreviewEnabled: Boolean,
-    onToggleSavePhotos: (Boolean) -> Unit,
-    onToggleNotifPreview: (Boolean) -> Unit,
-    onRequestPurge: () -> Unit,
-    onCopyId: () -> Unit,
-    onShowQr: () -> Unit
-) {
-    var copiedNotice by remember { mutableStateOf(false) }
-
-    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 14.dp)) {
-        item {
-            Surface(
-                color = SurfaceDark,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("自分の端末ID（初回固定・保存）", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                    Text(selfId, style = MaterialTheme.typography.bodyMedium, color = AccentTeal)
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = { onCopyId(); copiedNotice = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = DividerLight, contentColor = TextPrimary)
-                        ) {
-                            Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (copiedNotice) "コピー済み" else "コピー")
-                        }
-                        OutlinedButton(onClick = onShowQr, border = BorderStroke(1.dp, AccentTeal)) {
-                            Icon(Icons.Default.QrCode2, null, tint = AccentTeal, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("QRを表示", color = AccentTeal)
-                        }
-                    }
-                }
-            }
-        }
-        item {
-            Surface(
-                color = SurfaceDark,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
-            ) {
-                Column {
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("受信写真を端末に保存", color = TextPrimary, fontWeight = FontWeight.Medium)
-                            Text(if (savePhotosEnabled) "ON（Pictures/PRIMA に保存）" else "OFF（アプリ内表示のみ）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
-                        }
-                        Switch(checked = savePhotosEnabled, onCheckedChange = onToggleSavePhotos)
-                    }
-                    HorizontalDivider(color = DividerLight.copy(alpha = 0.7f))
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("通知プレビュー（平文秘匿固定）", color = TextPrimary, fontWeight = FontWeight.Medium)
-                            Text(if (notifPreviewEnabled) "固定文言モード（本文・名前は非表示）" else "完全秘匿モード（本文・名前は非表示）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
-                        }
-                        Switch(checked = notifPreviewEnabled, onCheckedChange = onToggleNotifPreview)
-                    }
-                }
-            }
-        }
-        item {
-            Surface(
-                color = SurfaceDark,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, PurgeTitleRed.copy(alpha = 0.5f)),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp).clip(RoundedCornerShape(20.dp)).clickable(onClick = onRequestPurge)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("パージ（完全封鎖）", color = PurgeTitleRed, fontWeight = FontWeight.SemiBold)
-                    Text("ID・友達・履歴・鍵・Keystoreを一括破棄し使用不能にします", style = MaterialTheme.typography.bodySmall, color = PurgeBodyRed)
-                }
-            }
-        }
-        item {
-            Surface(
-                color = SurfaceDark,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, DividerLight.copy(alpha = 0.85f)),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.height(4.dp))
-                    Text("リレー通信: $RELAY_BASE_URL（Ephemeral ECDH・Keystore DEK・Blind通知）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun ChatRoomScreen(
-    friend: FriendItem,
-    messages: List<ChatMessage>,
-    onBack: () -> Unit,
-    onPickImage: () -> Unit,
-    onDeleteMessage: (String) -> Unit,
-    onSend: (String) -> Unit
-) {
-    var draft by remember { mutableStateOf("") }
-    var showEmojiPicker by remember { mutableStateOf(false) }
-    var menuTargetMsg by remember { mutableStateOf<ChatMessage?>(null) }
-    var confirmDeleteMsg by remember { mutableStateOf<ChatMessage?>(null) }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
-    }
-
-    Scaffold(
-        containerColor = BgDark,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = {
-            Surface(color = SurfaceDark, modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
-                Column {
-                    Row(modifier = Modifier.fillMaxWidth().height(62.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "戻る", tint = TextPrimary) }
-                        AvatarCircle(name = friend.name, id = friend.id)
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(friend.id, style = MaterialTheme.typography.labelSmall, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        if (friend.verifiedQr) {
-                            Icon(Icons.Default.Lock, contentDescription = "E2EE", tint = AccentTeal, modifier = Modifier.padding(end = 14.dp).size(18.dp))
-                        }
-                    }
-                    HorizontalDivider(color = DividerLight.copy(alpha = 0.7f), thickness = 1.dp)
-                }
-            }
-        },
-        bottomBar = {
-            Surface(color = SurfaceDark.copy(alpha = 0.96f), modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
-                Column {
-                    HorizontalDivider(color = DividerLight.copy(alpha = 0.7f), thickness = 1.dp)
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            color = BgDark,
-                            shape = RoundedCornerShape(28.dp),
-                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { showEmojiPicker = !showEmojiPicker }, modifier = Modifier.size(40.dp)) {
-                                    Icon(Icons.Outlined.SentimentSatisfied, contentDescription = "絵文字", tint = TextMuted, modifier = Modifier.size(23.dp))
-                                }
-                                OutlinedTextField(
-                                    value = draft,
-                                    onValueChange = { draft = it },
-                                    placeholder = { Text("メッセージを入力...", color = TextMuted) },
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 4,
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = Color.Transparent,
-                                        unfocusedBorderColor = Color.Transparent,
-                                        focusedTextColor = TextPrimary,
-                                        unfocusedTextColor = TextPrimary,
-                                        focusedContainerColor = Color.Transparent,
-                                        unfocusedContainerColor = Color.Transparent
-                                    )
-                                )
-                                IconButton(onClick = onPickImage, modifier = Modifier.size(40.dp)) {
-                                    Icon(Icons.Outlined.Image, contentDescription = "写真送信", tint = TextPrimary.copy(alpha = 0.88f), modifier = Modifier.size(22.dp))
-                                }
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        IconButton(
-                            onClick = {
-                                if (draft.isNotBlank()) {
-                                    onSend(draft)
-                                    draft = ""
-                                    showEmojiPicker = false
-                                }
-                            },
-                            modifier = Modifier.size(46.dp).clip(CircleShape).background(BubblePeer)
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "送信",
-                                tint = Color.White,
-                                modifier = Modifier.size(19.dp).graphicsLayer {
-                                    rotationZ = -42f
-                                    translationX = 1.5f
-                                    translationY = -1f
-                                }
-                            )
-                        }
-                    }
-                    if (showEmojiPicker) {
-                        Row(modifier = Modifier.fillMaxWidth().background(SurfaceDark).padding(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                            listOf("😀", "😂", "👍", "🙏", "🔥", "❤️", "😢", "OK").forEach { emoji ->
-                                Text(
-                                    text = emoji,
-                                    color = TextPrimary,
-                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { draft += emoji }.padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    ) { innerPadding ->
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (friend.verifiedQr) {
-                item {
-                    Surface(
-                        color = SurfaceDark,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, DividerLight),
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
-                    ) {
-                        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                            Icon(Icons.Default.Lock, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("このチャットはエンドツーエンドで暗号化されています", style = MaterialTheme.typography.labelMedium, color = TextMuted)
-                        }
-                    }
-                }
-            }
-            items(messages, key = { it.msgId }) { msg ->
-                val bitmap = remember(msg.imageB64) { decodeBitmapBase64(msg.imageB64) }
-                val arrangement = if (msg.isMine) Arrangement.Start else Arrangement.End
-                val bubbleColor = if (msg.isMine) BubbleMine else BubblePeer
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = arrangement) {
-                    Surface(
-                        color = bubbleColor,
-                        shape = RoundedCornerShape(18.dp),
-                        border = if (msg.isMine) BorderStroke(1.dp, BorderLight) else null,
-                        modifier = Modifier
-                            .padding(start = if (msg.isMine) 0.dp else 56.dp, end = if (msg.isMine) 56.dp else 0.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .combinedClickable(onClick = {}, onLongClick = { menuTargetMsg = msg })
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                            if (bitmap != null) {
-                                Image(
-                                    bitmap = bitmap.asImageBitmap(),
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp).clip(RoundedCornerShape(14.dp))
-                                )
-                                Spacer(Modifier.height(6.dp))
-                            }
-                            Text(msg.text, color = Color.White)
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                msg.time,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (msg.isMine) TextMuted else Color.White.copy(alpha = 0.78f),
-                                modifier = Modifier.align(Alignment.End)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    val targetMenu = menuTargetMsg
-    if (targetMenu != null) {
-        AlertDialog(
-            onDismissRequest = { menuTargetMsg = null },
-            containerColor = SurfaceDark,
-            title = { Text("メッセージ操作", color = TextPrimary) },
-            text = {
-                TextButton(
-                    onClick = {
-                        menuTargetMsg = null
-                        confirmDeleteMsg = targetMenu
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("この端末から消去", color = PurgeBodyRed, fontWeight = FontWeight.SemiBold) }
-            },
-            confirmButton = {},
-            dismissButton = { TextButton(onClick = { menuTargetMsg = null }) { Text("キャンセル", color = TextMuted) } }
-        )
-    }
-
-    val targetConfirm = confirmDeleteMsg
-    if (targetConfirm != null) {
-        AlertDialog(
-            onDismissRequest = { confirmDeleteMsg = null },
-            containerColor = SurfaceDark,
-            title = { Text("本当に削除しますか？", color = TextPrimary) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmDeleteMsg = null
-                        onDeleteMessage(targetConfirm.msgId)
-                    }
-                ) { Text("削除", color = PurgeBodyRed, fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = { TextButton(onClick = { confirmDeleteMsg = null }) { Text("キャンセル", color = TextMuted) } }
-        )
-    }
-}
-
-@Composable
-private fun PrimaShieldLogo(modifier: Modifier = Modifier, tint: Color = Color(0xFF5042F9)) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val shield = Path().apply {
-            moveTo(w * 0.50f, h * 0.08f)
-            lineTo(w * 0.86f, h * 0.23f)
-            lineTo(w * 0.86f, h * 0.52f)
-            cubicTo(w * 0.86f, h * 0.74f, w * 0.71f, h * 0.88f, w * 0.50f, h * 0.95f)
-            cubicTo(w * 0.29f, h * 0.88f, w * 0.14f, h * 0.74f, w * 0.14f, h * 0.52f)
-            lineTo(w * 0.14f, h * 0.23f)
-            close()
-        }
-        drawPath(path = shield, color = tint)
-
-        val lockBodyTop = h * 0.48f
-        val lockBodyHeight = h * 0.28f
-        drawRoundRect(
-            color = BgDark,
-            topLeft = Offset(w * 0.34f, lockBodyTop),
-            size = Size(w * 0.32f, lockBodyHeight),
-            cornerRadius = CornerRadius(w * 0.06f, w * 0.06f)
-        )
-        drawArc(
-            color = BgDark,
-            startAngle = 180f,
-            sweepAngle = 180f,
-            useCenter = false,
-            topLeft = Offset(w * 0.38f, h * 0.31f),
-            size = Size(w * 0.24f, h * 0.26f),
-            style = Stroke(width = w * 0.075f, cap = StrokeCap.Round)
-        )
-        drawCircle(color = tint, radius = w * 0.055f, center = Offset(w * 0.50f, h * 0.60f))
-    }
-}
-
-@Composable
-private fun AvatarCircle(name: String, id: String, size: Dp = 40.dp) {
-    val initial = name.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-    val colorIndex = abs(id.hashCode()) % AvatarBgPalette.size
-    Box(
-        modifier = Modifier.size(size).clip(CircleShape).background(AvatarBgPalette[colorIndex]),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = initial,
-            color = AvatarTextPalette[colorIndex],
-            fontWeight = FontWeight.Bold,
-            style = if (size >= 52.dp) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium
-        )
-    }
-}
+                            friends.any { it.id == code } -> statusMsg = "すでに
