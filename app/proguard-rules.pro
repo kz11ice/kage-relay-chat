@@ -1,2 +1,1 @@
--keep class org.webrtc.** { *; }
--dontwarn org.webrtc.**
+# Keep rules for release builds (add rules here only when needed)
