@@ -1,2 +1,2 @@
-# MVP1 minimal keep rules
--keepattributes *Annotation*
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**
