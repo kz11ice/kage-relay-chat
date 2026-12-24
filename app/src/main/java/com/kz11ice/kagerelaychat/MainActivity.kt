@@ -14,7 +14,6 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
-import android.media.AudioManager
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
@@ -63,18 +62,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.SentimentSatisfied
 import androidx.compose.material3.AlertDialog
@@ -98,7 +92,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -135,9 +128,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
-import io.getstream.webrtc.android.AudioDeviceModule
-import io.getstream.webrtc.android.PeerConnectionFactory
-import io.getstream.webrtc.android.audio.JavaAudioDeviceModule
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -145,21 +135,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
-import org.webrtc.AudioSource
-import org.webrtc.AudioTrack
-import org.webrtc.CandidatePairChangeEvent
-import org.webrtc.DataChannel
-import org.webrtc.IceCandidate
-import org.webrtc.IceConnectionState
-import org.webrtc.MediaConstraints
-import org.webrtc.MediaStream
-import org.webrtc.PeerConnection
-import org.webrtc.PeerConnection.IceServer
-import org.webrtc.PeerConnection.RTCConfiguration
-import org.webrtc.PeerConnection.SdpSemantics
-import org.webrtc.RtpReceiver
-import org.webrtc.SdpObserver
-import org.webrtc.SessionDescription
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -248,22 +223,6 @@ private enum class MainTab(val label: String) {
     SETTINGS("設定")
 }
 
-private enum class CallPhase {
-    IDLE,
-    OUTGOING,
-    INCOMING,
-    CONNECTED
-}
-
-private data class CallSessionUi(
-    val callId: String,
-    val peerId: String,
-    val peerName: String,
-    val phase: CallPhase,
-    val muted: Boolean = false,
-    val speakerOn: Boolean = false
-)
-
 private data class FriendItem(
     val id: String,
     val name: String,
@@ -318,252 +277,8 @@ private const val KEY_PURGED_LOCKOUT = "purged_lockout_v1"
 
 private val sendExecutor = Executors.newSingleThreadExecutor()
 private val pollExecutor = Executors.newSingleThreadExecutor()
-private val rtcExecutor = Executors.newSingleThreadExecutor()
 private val pollGeneration = AtomicLong(0L)
 private val pollInFlight = AtomicBoolean(false)
-
-// オンメモリ通話マネージャ（ディスク永続化なし・パージ時に即破棄）
-private object EphemeralCallEngine {
-    private val lock = Any()
-    private var factory: PeerConnectionFactory? = null
-    private var audioDeviceModule: AudioDeviceModule? = null
-    private var peerConnection: PeerConnection? = null
-    private var localAudioSource: AudioSource? = null
-    private var localAudioTrack: AudioTrack? = null
-    private val pendingRemoteIce = mutableListOf<IceCandidate>()
-    private var remoteDescriptionSet = false
-    private var currentCallId: String = ""
-    private var currentPeerId: String = ""
-
-    fun ensureFactory(context: Context): PeerConnectionFactory? = synchronized(lock) {
-        if (factory != null) return factory
-        return try {
-            val adm = JavaAudioDeviceModule.builder(context.applicationContext)
-                .setUseHardwareAcousticEchoCanceler(true)
-                .setUseHardwareNoiseSuppressor(true)
-                .createAudioDeviceModule()
-            val initOpts = PeerConnectionFactory.InitializationOptions
-                .builder(context.applicationContext)
-                .createInitializationOptions()
-            PeerConnectionFactory.initialize(initOpts)
-            val options = PeerConnectionFactory.Options()
-            val f = PeerConnectionFactory.builder()
-                .setOptions(options)
-                .setAudioDeviceModule(adm)
-                .createPeerConnectionFactory()
-            audioDeviceModule = adm
-            factory = f
-            f
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    fun startSession(
-        context: Context,
-        callId: String,
-        peerId: String,
-        onIceCandidate: (IceCandidate) -> Unit,
-        onConnected: () -> Unit,
-        onRemoteHangup: () -> Unit
-    ): Boolean = synchronized(lock) {
-        closeSessionInternal(context)
-        val f = ensureFactory(context) ?: return false
-        return try {
-            val iceServers = listOf(
-                IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
-            )
-            val config = RTCConfiguration(iceServers).apply {
-                sdpSemantics = SdpSemantics.UNIFIED_PLAN
-            }
-            val observer = object : PeerConnection.Observer {
-                override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
-                override fun onIceConnectionChange(state: IceConnectionState?) {
-                    if (state == IceConnectionState.CONNECTED) {
-                        onConnected()
-                    } else if (state == IceConnectionState.FAILED || state == IceConnectionState.CLOSED) {
-                        onRemoteHangup()
-                    }
-                }
-                override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
-                override fun onIceCandidate(candidate: IceCandidate?) {
-                    if (candidate != null) onIceCandidate(candidate)
-                }
-                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
-                override fun onAddStream(stream: MediaStream?) {}
-                override fun onRemoveStream(stream: MediaStream?) {}
-                override fun onDataChannel(dc: DataChannel?) {}
-                override fun onRenegotiationNeeded() {}
-                override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {}
-                override fun onCandidatePairChange(event: CandidatePairChangeEvent?) {}
-            }
-            val pc = f.createPeerConnection(config, observer) ?: return false
-            val audioConstraints = MediaConstraints()
-            val src = f.createAudioSource(audioConstraints)
-            val track = f.createAudioTrack("prima_audio_${UUID.randomUUID()}", src).apply {
-                setEnabled(true)
-            }
-            pc.addTrack(track, listOf("prima_stream"))
-
-            peerConnection = pc
-            localAudioSource = src
-            localAudioTrack = track
-            pendingRemoteIce.clear()
-            remoteDescriptionSet = false
-            currentCallId = callId
-            currentPeerId = peerId
-            configureAudioMode(context, speakerOn = false, active = true)
-            true
-        } catch (_: Exception) {
-            closeSessionInternal(context)
-            false
-        }
-    }
-
-    fun activeCallId(): String = synchronized(lock) { currentCallId }
-    fun activePeerId(): String = synchronized(lock) { currentPeerId }
-
-    fun createOffer(onReady: (SessionDescription) -> Unit) = synchronized(lock) {
-        val pc = peerConnection ?: return
-        pc.createOffer(object : SdpObserver {
-            override fun onCreateSuccess(desc: SessionDescription?) {
-                if (desc == null) return
-                pc.setLocalDescription(object : SdpObserver {
-                    override fun onCreateSuccess(p0: SessionDescription?) {}
-                    override fun onSetSuccess() { onReady(desc) }
-                    override fun onCreateFailure(p0: String?) {}
-                    override fun onSetFailure(p0: String?) {}
-                }, desc)
-            }
-            override fun onSetSuccess() {}
-            override fun onCreateFailure(p0: String?) {}
-            override fun onSetFailure(p0: String?) {}
-        }, MediaConstraints())
-    }
-
-    fun acceptOfferAndCreateAnswer(remoteSdp: String, onReady: (SessionDescription) -> Unit) = synchronized(lock) {
-        val pc = peerConnection ?: return
-        val desc = SessionDescription(SessionDescription.Type.OFFER, remoteSdp)
-        pc.setRemoteDescription(object : SdpObserver {
-            override fun onCreateSuccess(p0: SessionDescription?) {}
-            override fun onSetSuccess() {
-                remoteDescriptionSet = true
-                flushPendingIceLocked(pc)
-                pc.createAnswer(object : SdpObserver {
-                    override fun onCreateSuccess(answer: SessionDescription?) {
-                        if (answer == null) return
-                        pc.setLocalDescription(object : SdpObserver {
-                            override fun onCreateSuccess(p0: SessionDescription?) {}
-                            override fun onSetSuccess() { onReady(answer) }
-                            override fun onCreateFailure(p0: String?) {}
-                            override fun onSetFailure(p0: String?) {}
-                        }, answer)
-                    }
-                    override fun onSetSuccess() {}
-                    override fun onCreateFailure(p0: String?) {}
-                    override fun onSetFailure(p0: String?) {}
-                }, MediaConstraints())
-            }
-            override fun onCreateFailure(p0: String?) {}
-            override fun onSetFailure(p0: String?) {}
-        }, desc)
-    }
-
-    fun setRemoteAnswer(remoteSdp: String) = synchronized(lock) {
-        val pc = peerConnection ?: return
-        val desc = SessionDescription(SessionDescription.Type.ANSWER, remoteSdp)
-        pc.setRemoteDescription(object : SdpObserver {
-            override fun onCreateSuccess(p0: SessionDescription?) {}
-            override fun onSetSuccess() {
-                remoteDescriptionSet = true
-                flushPendingIceLocked(pc)
-            }
-            override fun onCreateFailure(p0: String?) {}
-            override fun onSetFailure(p0: String?) {}
-        }, desc)
-    }
-
-    fun addRemoteIce(candidate: IceCandidate) = synchronized(lock) {
-        val pc = peerConnection
-        if (pc != null && remoteDescriptionSet) {
-            pc.addIceCandidate(candidate)
-        } else {
-            pendingRemoteIce.add(candidate)
-        }
-    }
-
-    private fun flushPendingIceLocked(pc: PeerConnection) {
-        pendingRemoteIce.forEach { pc.addIceCandidate(it) }
-        pendingRemoteIce.clear()
-    }
-
-    fun setMuted(muted: Boolean) = synchronized(lock) {
-        localAudioTrack?.setEnabled(!muted)
-    }
-
-    fun setSpeakerOn(context: Context, speakerOn: Boolean) = synchronized(lock) {
-        configureAudioMode(context, speakerOn = speakerOn, active = peerConnection != null)
-    }
-
-    private fun configureAudioMode(context: Context, speakerOn: Boolean, active: Boolean) {
-        try {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            if (active) {
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    am.clearCommunicationDevice()
-                    if (speakerOn) {
-                        val speaker = am.availableCommunicationDevices.firstOrNull {
-                            it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                        }
-                        if (speaker != null) am.setCommunicationDevice(speaker)
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    am.isSpeakerphoneOn = speakerOn
-                }
-            } else {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    am.clearCommunicationDevice()
-                } else {
-                    @Suppress("DEPRECATION")
-                    am.isSpeakerphoneOn = false
-                }
-                am.mode = AudioManager.MODE_NORMAL
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    fun closeSession(context: Context) = synchronized(lock) {
-        closeSessionInternal(context)
-    }
-
-    private fun closeSessionInternal(context: Context) {
-        try { localAudioTrack?.setEnabled(false) } catch (_: Exception) {}
-        try { localAudioTrack?.dispose() } catch (_: Exception) {}
-        try { localAudioSource?.dispose() } catch (_: Exception) {}
-        try { peerConnection?.close() } catch (_: Exception) {}
-        try { peerConnection?.dispose() } catch (_: Exception) {}
-        localAudioTrack = null
-        localAudioSource = null
-        peerConnection = null
-        pendingRemoteIce.clear()
-        remoteDescriptionSet = false
-        currentCallId = ""
-        currentPeerId = ""
-        configureAudioMode(context, speakerOn = false, active = false)
-    }
-
-    fun purgeAll(context: Context) = synchronized(lock) {
-        closeSessionInternal(context)
-        try { audioDeviceModule?.release() } catch (_: Exception) {}
-        try { factory?.dispose() } catch (_: Exception) {}
-        audioDeviceModule = null
-        factory = null
-    }
-}
 
 private sealed interface PollResult {
     data class Success(val bodies: List<String>) : PollResult
@@ -1480,7 +1195,6 @@ private fun executePurgeLockout(
     seenMsgQueue: ArrayDeque<String>,
     seenMsgSet: MutableSet<String>
 ) {
-    EphemeralCallEngine.purgeAll(context)
     pollGeneration.incrementAndGet()
     shredAllDeks(context, dekRing)
     deleteKeystoreWrapKey()
@@ -1523,11 +1237,6 @@ class MainActivity : ComponentActivity() {
         if (!isPurgedLocked(this)) {
             incomingQrText = extractIncomingQrText(intent)
         }
-    }
-
-    override fun onDestroy() {
-        EphemeralCallEngine.closeSession(this)
-        super.onDestroy()
     }
 
     private fun extractIncomingQrText(intent: Intent?): String? {
@@ -1592,10 +1301,6 @@ private fun PrimaApp(
     var showPurgeStep1Dialog by remember { mutableStateOf(false) }
     var showPurgeStep2Dialog by remember { mutableStateOf(false) }
 
-    // オンメモリ通話状態（履歴・ログは保存しない）
-    var callUi by remember { mutableStateOf<CallSessionUi?>(null) }
-    var pendingCallFriend by remember { mutableStateOf<FriendItem?>(null) }
-
     val friends = remember {
         mutableStateListOf<FriendItem>().apply {
             if (loaded != null && loaded.friends.isNotEmpty()) addAll(loaded.friends)
@@ -1610,167 +1315,6 @@ private fun PrimaApp(
         mutableMapOf<String, MutableList<ChatMessage>>().apply {
             loaded?.messagesByFriend?.forEach { (k, v) -> put(k, v.toMutableList()) }
         }
-    }
-
-    fun sendEncryptedCallSignal(toId: String, callId: String, signalType: String, payloadJson: JSONObject) {
-        val peerPub = peerPubKeys[toId] ?: return
-        val msgId = newMsgId()
-        val aad = "$myInviteCode|$toId|$msgId|$signalType"
-        val enc = encryptEphemeralForPeer(peerPub, payloadJson.toString().toByteArray(Charsets.UTF_8), aad) ?: return
-        sendRelayPacket(
-            context,
-            toId,
-            JSONObject().apply {
-                put("type", signalType)
-                put("fromId", myInviteCode)
-                put("msgId", msgId)
-                put("callId", callId)
-                put("ephPub", enc.optString("ephPub", ""))
-                put("iv", enc.optString("iv", ""))
-                put("ct", enc.optString("ct", ""))
-            }
-        )
-    }
-
-    fun hangupCall(notifyPeer: Boolean) {
-        val active = callUi
-        callUi = null
-        EphemeralCallEngine.closeSession(context)
-        if (notifyPeer && active != null) {
-            sendEncryptedCallSignal(
-                toId = active.peerId,
-                callId = active.callId,
-                signalType = "call_hangup",
-                payloadJson = JSONObject().put("callId", active.callId)
-            )
-        }
-    }
-
-    fun startOutgoingCallInternal(friend: FriendItem) {
-        val callId = UUID.randomUUID().toString()
-        val ok = EphemeralCallEngine.startSession(
-            context = context,
-            callId = callId,
-            peerId = friend.id,
-            onIceCandidate = { cand ->
-                val iceJson = JSONObject().apply {
-                    put("callId", callId)
-                    put("sdpMid", cand.sdpMid)
-                    put("sdpMLineIndex", cand.sdpMLineIndex)
-                    put("candidate", cand.sdp)
-                }
-                sendEncryptedCallSignal(friend.id, callId, "call_ice", iceJson)
-            },
-            onConnected = {
-                scope.launch {
-                    callUi = callUi?.takeIf { it.callId == callId }?.copy(phase = CallPhase.CONNECTED)
-                }
-            },
-            onRemoteHangup = {
-                scope.launch {
-                    if (callUi?.callId == callId) {
-                        callUi = null
-                        EphemeralCallEngine.closeSession(context)
-                        snackbarHostState.showSnackbar("通話が終了しました")
-                    }
-                }
-            }
-        )
-        if (!ok) {
-            scope.launch { snackbarHostState.showSnackbar("通話の初期化に失敗しました") }
-            return
-        }
-        callUi = CallSessionUi(
-            callId = callId,
-            peerId = friend.id,
-            peerName = friend.name,
-            phase = CallPhase.OUTGOING
-        )
-        EphemeralCallEngine.createOffer { desc ->
-            val offerJson = JSONObject().apply {
-                put("callId", callId)
-                put("sdp", desc.description)
-            }
-            sendEncryptedCallSignal(friend.id, callId, "call_offer", offerJson)
-        }
-    }
-
-    fun acceptIncomingCallInternal(session: CallSessionUi, remoteSdp: String) {
-        val ok = EphemeralCallEngine.startSession(
-            context = context,
-            callId = session.callId,
-            peerId = session.peerId,
-            onIceCandidate = { cand ->
-                val iceJson = JSONObject().apply {
-                    put("callId", session.callId)
-                    put("sdpMid", cand.sdpMid)
-                    put("sdpMLineIndex", cand.sdpMLineIndex)
-                    put("candidate", cand.sdp)
-                }
-                sendEncryptedCallSignal(session.peerId, session.callId, "call_ice", iceJson)
-            },
-            onConnected = {
-                scope.launch {
-                    callUi = callUi?.takeIf { it.callId == session.callId }?.copy(phase = CallPhase.CONNECTED)
-                }
-            },
-            onRemoteHangup = {
-                scope.launch {
-                    if (callUi?.callId == session.callId) {
-                        callUi = null
-                        EphemeralCallEngine.closeSession(context)
-                        snackbarHostState.showSnackbar("通話が終了しました")
-                    }
-                }
-            }
-        )
-        if (!ok) {
-            hangupCall(notifyPeer = true)
-            return
-        }
-        callUi = session.copy(phase = CallPhase.CONNECTED)
-        EphemeralCallEngine.acceptOfferAndCreateAnswer(remoteSdp) { answer ->
-            val ansJson = JSONObject().apply {
-                put("callId", session.callId)
-                put("sdp", answer.description)
-            }
-            sendEncryptedCallSignal(session.peerId, session.callId, "call_answer", ansJson)
-        }
-    }
-
-    val micPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        val target = pendingCallFriend
-        pendingCallFriend = null
-        if (granted && target != null) {
-            startOutgoingCallInternal(target)
-        } else if (!granted) {
-            scope.launch { snackbarHostState.showSnackbar("マイク権限が必要です") }
-        }
-    }
-
-    var pendingIncomingOffer by remember { mutableStateOf<Pair<CallSessionUi, String>?>(null) }
-    val acceptMicPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        val incoming = pendingIncomingOffer
-        pendingIncomingOffer = null
-        if (granted && incoming != null) {
-            acceptIncomingCallInternal(incoming.first, incoming.second)
-        } else if (incoming != null) {
-            sendEncryptedCallSignal(
-                toId = incoming.first.peerId,
-                callId = incoming.first.callId,
-                signalType = "call_hangup",
-                payloadJson = JSONObject().put("callId", incoming.first.callId)
-            )
-            callUi = null
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { EphemeralCallEngine.closeSession(context) }
     }
 
     LaunchedEffect(activeChatFriendId, friends.size, pendingRequests.size, messagesVersion, lifecycleOwner) {
@@ -1961,62 +1505,6 @@ private fun PrimaApp(
                                         upsertFriend(friends, fromId, fromName, "E2EE鍵交換完了・相互追加済み", verifiedQr = false)
                                         changed = true
                                     }
-                                    "call_offer", "call_answer", "call_ice", "call_hangup" -> {
-                                        val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
-                                        if (!senderFriend.verifiedQr) return@forEach
-                                        val ephPub = json.optString("ephPub", "")
-                                        val aad = "$fromId|$myInviteCode|$msgId|$type"
-                                        val decBytes = decryptEphemeralFromPeer(
-                                            privKey,
-                                            ephPub,
-                                            json.optString("iv", ""),
-                                            json.optString("ct", ""),
-                                            aad
-                                        ) ?: return@forEach
-                                        val sigJson = try { JSONObject(decBytes.toString(Charsets.UTF_8)) } catch (_: Exception) { null } ?: return@forEach
-                                        val callId = sigJson.optString("callId", "")
-                                        when (type) {
-                                            "call_offer" -> {
-                                                val sdp = sigJson.optString("sdp", "")
-                                                if (callId.isNotBlank() && sdp.isNotBlank() && callUi == null) {
-                                                    val session = CallSessionUi(
-                                                        callId = callId,
-                                                        peerId = fromId,
-                                                        peerName = senderFriend.name,
-                                                        phase = CallPhase.INCOMING
-                                                    )
-                                                    callUi = session
-                                                    pendingIncomingOffer = session to sdp
-                                                    showBlindNotification(context, fromId.hashCode())
-                                                }
-                                            }
-                                            "call_answer" -> {
-                                                val sdp = sigJson.optString("sdp", "")
-                                                if (callUi?.callId == callId && sdp.isNotBlank()) {
-                                                    EphemeralCallEngine.setRemoteAnswer(sdp)
-                                                    callUi = callUi?.copy(phase = CallPhase.CONNECTED)
-                                                }
-                                            }
-                                            "call_ice" -> {
-                                                val candStr = sigJson.optString("candidate", "")
-                                                if (candStr.isNotBlank()) {
-                                                    val cand = IceCandidate(
-                                                        sigJson.optString("sdpMid", "0"),
-                                                        sigJson.optInt("sdpMLineIndex", 0),
-                                                        candStr
-                                                    )
-                                                    EphemeralCallEngine.addRemoteIce(cand)
-                                                }
-                                            }
-                                            "call_hangup" -> {
-                                                if (callUi?.callId == callId || callId.isBlank()) {
-                                                    callUi = null
-                                                    pendingIncomingOffer = null
-                                                    EphemeralCallEngine.closeSession(context)
-                                                }
-                                            }
-                                        }
-                                    }
                                     "img_e2ee" -> {
                                         val senderFriend = friends.firstOrNull { it.id == fromId } ?: return@forEach
                                         if (!senderFriend.verifiedQr) return@forEach
@@ -2083,24 +1571,6 @@ private fun PrimaApp(
 
     val activeFriend = friends.firstOrNull { it.id == activeChatFriendId }
 
-    fun requestStartCall(friend: FriendItem) {
-        if (!friend.verifiedQr) {
-            scope.launch { snackbarHostState.showSnackbar("相互QR確認完了後に発信できます") }
-            return
-        }
-        if (callUi != null) {
-            scope.launch { snackbarHostState.showSnackbar("すでに通話中です") }
-            return
-        }
-        val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            startOutgoingCallInternal(friend)
-        } else {
-            pendingCallFriend = friend
-            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
-
     if (activeFriend != null) {
         val closeChat = {
             cancelNotificationById(context, activeFriend.id.hashCode())
@@ -2145,7 +1615,6 @@ private fun PrimaApp(
             friend = activeFriend,
             messages = threadSnapshot,
             onBack = closeChat,
-            onStartCall = { requestStartCall(activeFriend) },
             onPickImage = {
                 photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
@@ -2317,40 +1786,6 @@ private fun PrimaApp(
         }
     }
 
-    // オンメモリ通話オーバーレイ（履歴・ログは保存しない）
-    val currentCall = callUi
-    if (currentCall != null) {
-        CallOverlayDialog(
-            session = currentCall,
-            onAccept = {
-                val incoming = pendingIncomingOffer
-                if (incoming != null && incoming.first.callId == currentCall.callId) {
-                    val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                    if (granted) {
-                        pendingIncomingOffer = null
-                        acceptIncomingCallInternal(incoming.first, incoming.second)
-                    } else {
-                        acceptMicPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    }
-                }
-            },
-            onToggleMute = {
-                val next = !currentCall.muted
-                EphemeralCallEngine.setMuted(next)
-                callUi = currentCall.copy(muted = next)
-            },
-            onToggleSpeaker = {
-                val next = !currentCall.speakerOn
-                EphemeralCallEngine.setSpeakerOn(context, next)
-                callUi = currentCall.copy(speakerOn = next)
-            },
-            onHangup = {
-                pendingIncomingOffer = null
-                hangupCall(notifyPeer = true)
-            }
-        )
-    }
-
     if (showDeleteAllHistoryDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteAllHistoryDialog = false },
@@ -2383,7 +1818,7 @@ private fun PrimaApp(
             title = { Text("パージを起動します", color = PurgeTitleRed, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "このID・友達リスト・履歴・通話状態・すべての鍵を完全に破棄します。このPRIMAは二度と使用できなくなります。",
+                    "このID・友達リスト・履歴・すべての鍵を完全に破棄します。このPRIMAは二度と使用できなくなります。",
                     color = PurgeBodyRed
                 )
             },
@@ -2411,8 +1846,6 @@ private fun PrimaApp(
                 Button(
                     onClick = {
                         showPurgeStep2Dialog = false
-                        callUi = null
-                        pendingIncomingOffer = null
                         executePurgeLockout(context, dekRing, peerPubKeys, seenMsgQueue, seenMsgSet)
                         friends.clear()
                         pendingRequests.clear()
@@ -2583,79 +2016,6 @@ private fun PrimaApp(
                 TextButton(onClick = { scannedCandidate = null }) { Text("キャンセル", color = TextMuted) }
             }
         )
-    }
-}
-
-@Composable
-private fun CallOverlayDialog(
-    session: CallSessionUi,
-    onAccept: () -> Unit,
-    onToggleMute: () -> Unit,
-    onToggleSpeaker: () -> Unit,
-    onHangup: () -> Unit
-) {
-    Dialog(onDismissRequest = {}) {
-        Surface(
-            color = SurfaceDark,
-            shape = RoundedCornerShape(24.dp),
-            border = BorderStroke(1.dp, BorderLight),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                AvatarCircle(name = session.peerName, id = session.peerId, size = 64.dp)
-                Text(session.peerName, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = TextPrimary)
-                Text(
-                    text = when (session.phase) {
-                        CallPhase.OUTGOING -> "発信中..."
-                        CallPhase.INCOMING -> "着信中（履歴は残りません）"
-                        CallPhase.CONNECTED -> "E2EE音声通話中（履歴なし）"
-                        CallPhase.IDLE -> ""
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = AccentTeal
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(20.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (session.phase == CallPhase.INCOMING) {
-                        IconButton(
-                            onClick = onAccept,
-                            modifier = Modifier.size(56.dp).clip(CircleShape).background(AccentTeal)
-                        ) {
-                            Icon(Icons.Default.Call, contentDescription = "応答", tint = Color.White)
-                        }
-                    } else {
-                        IconButton(
-                            onClick = onToggleMute,
-                            modifier = Modifier.size(52.dp).clip(CircleShape).background(if (session.muted) BubblePeer else DividerLight)
-                        ) {
-                            Icon(
-                                if (session.muted) Icons.Default.MicOff else Icons.Default.Mic,
-                                contentDescription = "ミュート",
-                                tint = Color.White
-                            )
-                        }
-                        IconButton(
-                            onClick = onToggleSpeaker,
-                            modifier = Modifier.size(52.dp).clip(CircleShape).background(if (session.speakerOn) BubblePeer else DividerLight)
-                        ) {
-                            Icon(Icons.Default.VolumeUp, contentDescription = "スピーカー", tint = Color.White)
-                        }
-                    }
-                    IconButton(
-                        onClick = onHangup,
-                        modifier = Modifier.size(56.dp).clip(CircleShape).background(PurgeTitleRed)
-                    ) {
-                        Icon(Icons.Default.CallEnd, contentDescription = "切断", tint = Color.White)
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -2932,7 +2292,7 @@ private fun SettingsTab(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("パージ（完全封鎖）", color = PurgeTitleRed, fontWeight = FontWeight.SemiBold)
-                    Text("ID・友達・履歴・通話・鍵・Keystoreを一括破棄し使用不能にします", style = MaterialTheme.typography.bodySmall, color = PurgeBodyRed)
+                    Text("ID・友達・履歴・鍵・Keystoreを一括破棄し使用不能にします", style = MaterialTheme.typography.bodySmall, color = PurgeBodyRed)
                 }
             }
         }
@@ -2946,7 +2306,7 @@ private fun SettingsTab(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("QR認証済み友達数: ${verifiedFriendCount}人", color = TextPrimary, fontWeight = FontWeight.Medium)
                     Spacer(Modifier.height(4.dp))
-                    Text("リレー通信: $RELAY_BASE_URL（Ephemeral ECDH・Keystore DEK・Blind通知・WebRTC音声）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    Text("リレー通信: $RELAY_BASE_URL（Ephemeral ECDH・Keystore DEK・Blind通知）", style = MaterialTheme.typography.bodySmall, color = TextMuted)
                 }
             }
         }
@@ -2959,7 +2319,6 @@ private fun ChatRoomScreen(
     friend: FriendItem,
     messages: List<ChatMessage>,
     onBack: () -> Unit,
-    onStartCall: () -> Unit,
     onPickImage: () -> Unit,
     onDeleteMessage: (String) -> Unit,
     onSend: (String) -> Unit
@@ -2987,17 +2346,6 @@ private fun ChatRoomScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(friend.name, color = TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(friend.id, style = MaterialTheme.typography.labelSmall, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        IconButton(
-                            onClick = onStartCall,
-                            modifier = Modifier.padding(end = 6.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Call,
-                                contentDescription = "音声通話",
-                                tint = if (friend.verifiedQr) AccentTeal else TextMuted,
-                                modifier = Modifier.size(22.dp)
-                            )
                         }
                     }
                     HorizontalDivider(color = DividerLight.copy(alpha = 0.7f), thickness = 1.dp)
